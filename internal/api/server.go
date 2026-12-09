@@ -110,6 +110,9 @@ func (s *Server) useMiddleware(r chi.Router) {
 	r.Use(apimw.RealIP)
 	r.Use(apimw.ZerologRequestLogger)
 	r.Use(middleware.Recoverer)
+	// Early on purpose: any Use middleware wraps the routing, so on the way back
+	// it already knows which route matched.
+	r.Use(routeTag)
 	r.Use(middleware.Timeout(requestTimeout))
 
 	sizeLimiter := apimw.NewRequestSizeLimiter(s.config.GetMaxFileSizeBytes() * 2)
@@ -154,6 +157,32 @@ func (s *Server) useMiddleware(r chi.Router) {
 	}))
 }
 
+// routeTag names the server span after the chi route that matched and sets
+// http.route on it.
+//
+// otelhttp wraps the router from the outside and chi copies the request while
+// routing (r.WithContext), so the r.Pattern chi does set never reaches the span
+// or the metric: without this the span is just "GET" and every {id} endpoint
+// becomes a different "transaction". Reading the pattern after next.ServeHTTP
+// and handing it to telemetry.TagRoute fixes both the span and the
+// http.server.request.duration metric.
+func routeTag(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Deferred so a panicking handler — recovered further out — keeps the
+		// route name too.
+		defer func() {
+			rctx := chi.RouteContext(r.Context())
+			if rctx == nil {
+				return
+			}
+			// No route (404, 405) means an empty pattern, and TagRoute leaves the
+			// span alone rather than inventing an endpoint for it.
+			telemetry.TagRoute(r.Context(), r.Method, rctx.RoutePattern())
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
 // mountUIRoutes mounts the admin panel and its static assets.
 //
 // The routes are public at the router level and the panel authenticates itself:
@@ -194,7 +223,7 @@ func (s *Server) mountOperationalRoutes(r chi.Router) {
 	r.Get("/health", s.handler.HandleHealth)
 	r.Head("/health", s.handler.HandleHealth)
 
-	// /health answers "is the process up" and only pings the default backend.
+	// /health answers "is the process up" without blocking on backend I/O.
 	// /health/ready answers "what exactly is wrong": every registered backend,
 	// its circuit breaker, the cache, and which features are off for lack of
 	// configuration. That is the question actually asked when uploads fail
