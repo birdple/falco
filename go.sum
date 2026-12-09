@@ -95,8 +95,8 @@ github.com/huandu/xstrings v1.6.8 h1:ybnnxQGS4pqBzOYC3NkNZpOvnIfb7w/5/td35CD/qPU
 github.com/huandu/xstrings v1.6.8/go.mod h1:y5/lhBue+AyNmUVz9RLU9xbLR0o4KIIExikq4ovT0aE=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
-github.com/ivangsm/jay v1.0.0 h1:rHiGMhfdrZz4UVsiVXkQhKW6ZKMPvKpVoa3BBufvaVk=
-github.com/ivangsm/jay v1.0.0/go.mod h1:duJoty5SIXrPia/TpI/6zCOUZh7tqR+jkO3KYDFzVvo=
+github.com/ivangsm/jay v1.0.2 h1:X8WGMjgMpA1N7wk463MSEactibjR6qryv0tbo+xTr2s=
+github.com/ivangsm/jay v1.0.2/go.mod h1:0RTae3Ng57ryPXe0sxkKHH64Hvz7uppaCGqfXC9jTp4=
 github.com/jedib0t/go-pretty/v6 v6.9.5 h1:bNWoOiDlYYCDXbrYAput9I+LNFaeniOWkNK16WORz2g=
 github.com/jedib0t/go-pretty/v6 v6.9.5/go.mod h1:rDsMESQ3QyK0VMr1aeq/BErQLPk0tJ+ORkcjMMpnjeg=
 github.com/joho/godotenv v1.5.1 h1:7eLL/+HRGLY0ldzfGMeQkb7vMd0as4CfYvUVzLqw0N0=

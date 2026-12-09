@@ -11,7 +11,7 @@ require (
 	github.com/cshum/vipsgen v1.3.11
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-chi/cors v1.2.2
-	github.com/ivangsm/jay v1.0.0
+	github.com/ivangsm/jay v1.0.2
 	github.com/joho/godotenv v1.5.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/redis/go-redis/v9 v9.24.1
