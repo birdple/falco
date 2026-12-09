@@ -159,7 +159,9 @@ jobs:
 
       - name: Install libvips
         if: matrix.libc == 'native'
-        run: brew install vips
+        run: |
+          brew install vips
+          echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Build and smoke test (macOS)
         if: matrix.libc == 'native'
