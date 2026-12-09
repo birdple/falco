@@ -21,6 +21,7 @@ import (
 
 	"github.com/birdple/falco/internal/api/handlers"
 	"github.com/birdple/falco/internal/api/types"
+	"github.com/birdple/falco/internal/cache"
 	"github.com/birdple/falco/internal/config"
 	"github.com/birdple/falco/internal/pkg/hashutil"
 	"github.com/birdple/falco/internal/processor"
@@ -424,26 +425,34 @@ func TestHandleDelete_ListingTooLargeDeletesNothing(t *testing.T) {
 	mockStorage.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
 }
 
-// Additional Health tests
-func TestHandleHealth_StorageUnhealthy(t *testing.T) {
+// Additional Health / Ready tests
+func TestHandleHealth_StaysUpWhenStorageUnhealthy_ReadyReportsDegraded(t *testing.T) {
 	mockStorage := new(mocks.MockStorageBackend)
 	mockProcessor := newProcessorMock()
 
 	cfg := &config.Config{}
+	reg := storage.NewRegistry(mockStorage)
+	reg.Register("main", mockStorage)
 
-	startTime := time.Now()
+	h := handlers.NewHandler(cfg, mockStorage, mockProcessor, time.Now())
+	h.SetRegistry(reg)
 
-	h := handlers.NewHandler(cfg, mockStorage, mockProcessor, startTime)
+	// /health is pure liveness and must not do TCP storage checks.
+	healthReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	healthW := httptest.NewRecorder()
+	h.HandleHealth(healthW, healthReq)
+	assert.Equal(t, http.StatusOK, healthW.Code)
+	assert.Contains(t, healthW.Body.String(), "healthy")
+	mockStorage.AssertNotCalled(t, "Health", mock.Anything)
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-
+	// /health/ready probes storage and reports degraded when unhealthy.
+	mockProcessor.On("GetCacheStats").Return(cache.NoCacheStats())
 	mockStorage.On("Health", mock.Anything).Return(errors.New("storage unavailable"))
-
-	w := httptest.NewRecorder()
-	h.HandleHealth(w, req)
-
-	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-	assert.Contains(t, w.Body.String(), "unhealthy")
+	readyReq := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
+	readyW := httptest.NewRecorder()
+	h.HandleReady(readyW, readyReq)
+	assert.Equal(t, http.StatusServiceUnavailable, readyW.Code)
+	assert.Contains(t, readyW.Body.String(), "degraded")
 	mockStorage.AssertExpectations(t)
 }
 

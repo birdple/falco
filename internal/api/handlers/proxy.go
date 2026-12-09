@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -316,86 +317,25 @@ func (h *Handler) buildProxyCachedMetadata(cacheKey, format string, size int) *s
 // Which failures get negative-cached is a deliberate distinction. A dead link
 // (404/410), a non-image response or an oversized body are stable properties of
 // the URL and are remembered, so a crawler hammering the same bad URL does not
-// cost a fetch every time. Timeouts, connection errors, upstream 5xx/429 and
+// cost a fetch every time. Timeouts, connection errors, upstream 403/429/5xx and
 // processing failures are NOT remembered: they can be transient, and caching
 // them would keep serving an error after the cause is gone.
 func (h *Handler) fetchAndProcessRemote(rawURL, cacheKey string, params *processor.ProcessingParams) (*deliveryResult, error) {
-	// Re-check both caches: a sibling request may have just populated
-	// them while this goroutine was queued behind sf.Do's internal lock.
+	// Re-check transform cache: a sibling request may have just populated it
+	// while this goroutine was queued behind sf.Do's internal lock.
 	if cachedData, found := h.imageProcessor.GetFromCache(cacheKey); found {
 		return &deliveryResult{
 			data: cachedData,
 			meta: h.buildProxyCachedMetadata(cacheKey, params.Format, len(cachedData)),
 		}, nil
 	}
-	failureKey := proxyFailureKey(rawURL)
-	if fe, found := h.recallFailure(failureKey); found {
-		return nil, fe
+
+	src, err := h.fetchRemoteSource(rawURL)
+	if err != nil {
+		return nil, err
 	}
 
 	m := metrics.Default()
-
-	// The allowlist travels with the context so that it survives a redirect:
-	// the check in resolveProxyTarget only ever sees the first hop, and an
-	// allowed host answering with a Location elsewhere would otherwise turn
-	// the proxy into an open image relay (and poison the LRU under a cache
-	// key derived from the allowed URL).
-	fetchCtx, fetchCancel := context.WithTimeout(
-		httputil.WithHostAllowlist(context.Background(), cachedProxyAllowedHosts()),
-		10*time.Second,
-	)
-	defer fetchCancel()
-	fetchReq, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		logger.Error().Err(err).Str("url", rawURL).Msg("Failed to build proxy fetch request")
-		return nil, &fetchError{http.StatusBadRequest, "INVALID_URL", "Could not build request for url"}
-	}
-	fetchReq.Header.Set("User-Agent", "falco-proxy/1.0")
-
-	// "fetch" is observed once, below, only on a successful read of the
-	// full body — mixing in fast failures (bad host, connection refused)
-	// would skew the histogram toward looking artificially fast and
-	// defeat its purpose: telling "the CDN is slow" apart from "there's
-	// a queue" (see the semaphore_wait metric in vips_processor.go).
-	fetchStart := time.Now()
-	resp, err := h.httpClient.Do(fetchReq)
-	if err != nil {
-		logger.Warn().Err(err).Str("url", rawURL).Msg("Proxy fetch failed")
-		return nil, &fetchError{http.StatusBadGateway, "FETCH_FAILED", "Failed to fetch external image"}
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		logger.Warn().Int("status", resp.StatusCode).Str("url", rawURL).Msg("Proxy upstream non-2xx")
-		fe := &fetchError{http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream returned a non-2xx status"}
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			h.rememberFailure(failureKey, fe)
-		}
-		return nil, fe
-	}
-
-	// A raster image only: SVG is image/* too, and is script-capable.
-	ct := resp.Header.Get("Content-Type")
-	if !utils.IsImageContentType(ct) {
-		logger.Warn().Str("content_type", ct).Str("url", rawURL).Msg("Proxy upstream returned non-image content type")
-		fe := &fetchError{http.StatusUnsupportedMediaType, "NOT_AN_IMAGE", "Upstream did not return an image"}
-		h.rememberFailure(failureKey, fe)
-		return nil, fe
-	}
-	inputLabel := proxyInputLabel(ct)
-
-	limitedBody := io.LimitReader(resp.Body, proxyMaxBodyBytes+1)
-	bodyBytes, err := io.ReadAll(limitedBody)
-	if err != nil {
-		logger.Error().Err(err).Str("url", rawURL).Msg("Failed to read proxy response body")
-		return nil, &fetchError{http.StatusBadGateway, "FETCH_FAILED", "Failed to read external image"}
-	}
-	m.ImageProcessingDuration.WithLabelValues("fetch").Observe(time.Since(fetchStart).Seconds())
-	if int64(len(bodyBytes)) > proxyMaxBodyBytes {
-		fe := &fetchError{http.StatusRequestEntityTooLarge, "IMAGE_TOO_LARGE", "External image exceeds maximum allowed size"}
-		h.rememberFailure(failureKey, fe)
-		return nil, fe
-	}
 
 	// Processing failures are not negative-cached: unlike a dead link or
 	// a non-image response, they're not a stable property of the URL
@@ -404,13 +344,13 @@ func (h *Handler) fetchAndProcessRemote(rawURL, cacheKey string, params *process
 	// transform) is recorded inside Process() itself — vips_processor.go.
 	processCtx, processCancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer processCancel()
-	processedImage, err := h.imageProcessor.Process(processCtx, bytes.NewReader(bodyBytes), params, cacheKey)
+	processedImage, err := h.imageProcessor.Process(processCtx, bytes.NewReader(src.body), params, cacheKey)
 	if err != nil {
-		m.ImageProcessingTotal.WithLabelValues(inputLabel, params.Format, "error").Inc()
+		m.ImageProcessingTotal.WithLabelValues(src.inputLabel, params.Format, "error").Inc()
 		logger.Warn().Err(err).Str("url", rawURL).Msg("Failed to process proxy image")
 		return nil, processFailure(err)
 	}
-	m.ImageProcessingTotal.WithLabelValues(inputLabel, params.Format, "success").Inc()
+	m.ImageProcessingTotal.WithLabelValues(src.inputLabel, params.Format, "success").Inc()
 	defer func() { _ = processedImage.Data.Close() }()
 	data, err := processedBytes(processedImage)
 	if err != nil {
@@ -438,6 +378,193 @@ func (h *Handler) fetchAndProcessRemote(rawURL, cacheKey string, params *process
 		meta.ContentType = h.imageProcessor.GetContentType(meta.Format)
 	}
 	return &deliveryResult{data: data, meta: meta}, nil
+}
+
+type proxySource struct {
+	body       []byte
+	inputLabel string
+}
+
+// fetchRemoteSource returns the original upstream bytes for rawURL, hitting the
+// short-lived source LRU first and deduplicating concurrent fetches across
+// different output widths via proxySourceSF.
+func (h *Handler) fetchRemoteSource(rawURL string) (*proxySource, error) {
+	if src, ok := h.getProxySource(rawURL); ok {
+		return src, nil
+	}
+
+	failureKey := proxyFailureKey(rawURL)
+	if fe, found := h.recallFailure(failureKey); found {
+		return nil, fe
+	}
+
+	val, err, _ := h.proxySourceSF.Do(rawURL, func() (any, error) {
+		if src, ok := h.getProxySource(rawURL); ok {
+			return src, nil
+		}
+		if fe, found := h.recallFailure(failureKey); found {
+			return nil, fe
+		}
+
+		m := metrics.Default()
+
+		// The allowlist travels with the context so that it survives a redirect:
+		// the check in resolveProxyTarget only ever sees the first hop, and an
+		// allowed host answering with a Location elsewhere would otherwise turn
+		// the proxy into an open image relay (and poison the LRU under a cache
+		// key derived from the allowed URL).
+		fetchCtx, fetchCancel := context.WithTimeout(
+			httputil.WithHostAllowlist(context.Background(), cachedProxyAllowedHosts()),
+			10*time.Second,
+		)
+		defer fetchCancel()
+		fetchReq, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			logger.Error().Err(err).Str("url", rawURL).Msg("Failed to build proxy fetch request")
+			return nil, &fetchError{http.StatusBadRequest, "INVALID_URL", "Could not build request for url"}
+		}
+		fetchReq.Header.Set("User-Agent", "falco-proxy/1.0")
+
+		// "fetch" is observed once, below, only on a successful read of the
+		// full body — mixing in fast failures (bad host, connection refused)
+		// would skew the histogram toward looking artificially fast and
+		// defeat its purpose: telling "the CDN is slow" apart from "there's
+		// a queue" (see the semaphore_wait metric in vips_processor.go).
+		fetchStart := time.Now()
+		resp, err := h.httpClient.Do(fetchReq)
+		if err != nil {
+			logger.Warn().Err(err).Str("url", rawURL).Msg("Proxy fetch failed")
+			return nil, classifyFetchNetworkError(err, "Failed to fetch external image")
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			logger.Warn().Int("status", resp.StatusCode).Str("url", rawURL).Msg("Proxy upstream non-2xx")
+			fe, cacheNegative := mapUpstreamStatusError(resp.StatusCode)
+			if cacheNegative {
+				h.rememberFailure(failureKey, fe)
+			}
+			return nil, fe
+		}
+
+		// A raster image only: SVG is image/* too, and is script-capable.
+		ct := resp.Header.Get("Content-Type")
+		if !utils.IsImageContentType(ct) {
+			logger.Warn().Str("content_type", ct).Str("url", rawURL).Msg("Proxy upstream returned non-image content type")
+			fe := &fetchError{http.StatusUnsupportedMediaType, "NOT_AN_IMAGE", "Upstream did not return an image"}
+			h.rememberFailure(failureKey, fe)
+			return nil, fe
+		}
+		inputLabel := proxyInputLabel(ct)
+
+		limitedBody := io.LimitReader(resp.Body, proxyMaxBodyBytes+1)
+		bodyBytes, err := io.ReadAll(limitedBody)
+		if err != nil {
+			logger.Error().Err(err).Str("url", rawURL).Msg("Failed to read proxy response body")
+			return nil, classifyFetchNetworkError(err, "Failed to read external image")
+		}
+		m.ImageProcessingDuration.WithLabelValues("fetch").Observe(time.Since(fetchStart).Seconds())
+		if int64(len(bodyBytes)) > proxyMaxBodyBytes {
+			fe := &fetchError{http.StatusRequestEntityTooLarge, "IMAGE_TOO_LARGE", "External image exceeds maximum allowed size"}
+			h.rememberFailure(failureKey, fe)
+			return nil, fe
+		}
+
+		h.putProxySource(rawURL, inputLabel, bodyBytes)
+		return &proxySource{body: bodyBytes, inputLabel: inputLabel}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return val.(*proxySource), nil
+}
+
+func (h *Handler) getProxySource(rawURL string) (*proxySource, bool) {
+	if h.proxySourceCache == nil {
+		return nil, false
+	}
+	raw, found := h.proxySourceCache.Get(proxySourceCacheKey(rawURL))
+	if !found {
+		return nil, false
+	}
+	return decodeProxySource(raw)
+}
+
+func (h *Handler) putProxySource(rawURL, inputLabel string, body []byte) {
+	if h.proxySourceCache == nil {
+		return
+	}
+	encoded, ok := encodeProxySource(inputLabel, body)
+	if !ok {
+		return
+	}
+	ttl := proxySourceCacheTTL
+	if h.config != nil && h.config.Cache.TTLHrs > 0 {
+		ttl = min(h.config.GetCacheTTL(), proxySourceCacheTTL)
+	}
+	_ = h.proxySourceCache.Set(proxySourceCacheKey(rawURL), encoded, ttl)
+}
+
+func proxySourceCacheKey(rawURL string) string {
+	return cacheObjectKey(proxyNamespace+"src", rawURL)
+}
+
+func encodeProxySource(inputLabel string, body []byte) ([]byte, bool) {
+	if len(inputLabel) > 255 {
+		return nil, false
+	}
+	out := make([]byte, 1+len(inputLabel)+len(body))
+	out[0] = byte(len(inputLabel))
+	copy(out[1:], inputLabel)
+	copy(out[1+len(inputLabel):], body)
+	return out, true
+}
+
+func decodeProxySource(raw []byte) (*proxySource, bool) {
+	if len(raw) < 1 {
+		return nil, false
+	}
+	labelLen := int(raw[0])
+	if len(raw) < 1+labelLen {
+		return nil, false
+	}
+	return &proxySource{
+		inputLabel: string(raw[1 : 1+labelLen]),
+		body:       raw[1+labelLen:],
+	}, true
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func classifyFetchNetworkError(err error, fallbackMsg string) *fetchError {
+	if isTimeoutError(err) {
+		return &fetchError{http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "Upstream request timed out"}
+	}
+	return &fetchError{http.StatusBadGateway, "FETCH_FAILED", fallbackMsg}
+}
+
+func mapUpstreamStatusError(statusCode int) (fe *fetchError, cacheNegative bool) {
+	switch statusCode {
+	case http.StatusNotFound, http.StatusGone:
+		return &fetchError{http.StatusNotFound, "UPSTREAM_NOT_FOUND", "External image not found"}, true
+	case http.StatusForbidden, http.StatusUnauthorized:
+		return &fetchError{http.StatusForbidden, "UPSTREAM_FORBIDDEN", "Upstream denied access to external image"}, false
+	case http.StatusTooManyRequests:
+		return &fetchError{http.StatusTooManyRequests, "UPSTREAM_RATE_LIMITED", "Upstream rate limited external image request"}, false
+	case http.StatusGatewayTimeout:
+		return &fetchError{http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "Upstream timed out"}, false
+	default:
+		if statusCode >= 500 {
+			return &fetchError{http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream returned a 5xx status"}, false
+		}
+		return &fetchError{http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream returned a non-2xx status"}, false
+	}
 }
 
 // proxyInputLabel maps an upstream Content-Type onto a bounded metric label.

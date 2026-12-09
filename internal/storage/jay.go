@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -41,11 +42,29 @@ type jayClientIface interface {
 
 // JayStorage is a Falco StorageBackend backed by Jay's native protocol.
 type JayStorage struct {
-	client    jayClientIface
-	bucket    string
-	adminAddr string // "http://host:port" for stats calls (normalized in NewJayStorage)
-	tokenID   string
-	tokenSec  string
+	client     jayClientIface
+	httpClient *http.Client
+	bucket     string
+	adminAddr  string // "http://host:port" for stats calls (normalized in NewJayStorage)
+	tokenID    string
+	tokenSec   string
+}
+
+var defaultJayStatsClient = newJayStatsClient()
+
+func newJayStatsClient() *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
 }
 
 // NewJayStorage dials Jay, ensures the bucket exists, and returns a backend.
@@ -76,11 +95,12 @@ func NewJayStorage(cfg *JayConfig) (*JayStorage, error) {
 	}
 
 	js := &JayStorage{
-		client:    c,
-		bucket:    cfg.Bucket,
-		adminAddr: admin,
-		tokenID:   cfg.TokenID,
-		tokenSec:  cfg.Secret,
+		client:     c,
+		httpClient: newJayStatsClient(),
+		bucket:     cfg.Bucket,
+		adminAddr:  admin,
+		tokenID:    cfg.TokenID,
+		tokenSec:   cfg.Secret,
 	}
 
 	// Ensure the bucket exists (idempotent).
@@ -180,6 +200,12 @@ func (s *JayStorage) Stat(ctx context.Context, key string) (*ImageMetadata, erro
 // which matters: the same JayStorage can be reached through more than one
 // registry entry (as a bucket and as another bucket's backup target).
 func (s *JayStorage) Close(context.Context) error {
+	if s.httpClient != nil {
+		s.httpClient.CloseIdleConnections()
+	}
+	if s.client == nil {
+		return nil
+	}
 	return s.client.Close()
 }
 
@@ -310,7 +336,10 @@ func (s *JayStorage) GetStats(ctx context.Context) (*StorageStats, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+s.tokenID+":"+s.tokenSec)
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := s.httpClient
+	if client == nil {
+		client = defaultJayStatsClient
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("jay: stats call: %w", err)

@@ -186,14 +186,30 @@ func TestHandleHealth_Success(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 
-	mockStorage.On("Health", mock.Anything).Return(nil)
-
 	w := httptest.NewRecorder()
 	h.HandleHealth(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), "healthy")
-	mockStorage.AssertExpectations(t)
+	mockStorage.AssertNotCalled(t, "Health", mock.Anything)
+}
+
+func TestHandleHealth_HeadSkipsBody(t *testing.T) {
+	mockStorage := new(mocks.MockStorageBackend)
+	mockProcessor := newProcessorMock()
+
+	cfg := &config.Config{}
+	h := handlers.NewHandler(cfg, mockStorage, mockProcessor, time.Now())
+
+	req := httptest.NewRequest(http.MethodHead, "/health", nil)
+	w := httptest.NewRecorder()
+	h.HandleHealth(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	assert.Empty(t, w.Body.String())
+	mockStorage.AssertNotCalled(t, "Health", mock.Anything)
 }
 
 // Error case tests

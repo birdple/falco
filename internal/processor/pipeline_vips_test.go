@@ -2,13 +2,16 @@ package processor
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
 	"os"
 	"testing"
+	"time"
 
+	"github.com/birdple/falco/internal/cache"
 	"github.com/cshum/vipsgen/vips"
 )
 
@@ -295,5 +298,116 @@ func TestSaturationSurvivesAnUntaggedImage(t *testing.T) {
 	}
 	if img.Interpretation() != vips.InterpretationSrgb {
 		t.Errorf("expected the fallback to sRGB, got %v", img.Interpretation())
+	}
+}
+
+func TestProcess_ShrinkOnLoadDimensions(t *testing.T) {
+	p := NewVipsProcessor(10, 85, FormatWebP, 2048, 2048)
+
+	encodePNG := func(w, h int) []byte {
+		img := newTestImage(t, w, h, []float64{100, 150, 200})
+		defer img.Close()
+		return pngBytes(t, img)
+	}
+
+	cases := []struct {
+		name         string
+		srcW, srcH   int
+		params       *ProcessingParams
+		wantW, wantH int
+	}{
+		{
+			name:   "width-only downscale preserves aspect ratio",
+			srcW:   800,
+			srcH:   400,
+			params: &ProcessingParams{Width: 200, Format: "webp"},
+			wantW:  200,
+			wantH:  100,
+		},
+		{
+			name:   "width-only portrait downscale is not constrained to square",
+			srcW:   400,
+			srcH:   800,
+			params: &ProcessingParams{Width: 200, Format: "webp"},
+			wantW:  200,
+			wantH:  400,
+		},
+		{
+			name:   "width-only cap does not upscale small image",
+			srcW:   120,
+			srcH:   90,
+			params: &ProcessingParams{Width: 600, Format: "webp"},
+			wantW:  120,
+			wantH:  90,
+		},
+		{
+			name:   "height-only downscale preserves aspect ratio",
+			srcW:   800,
+			srcH:   400,
+			params: &ProcessingParams{Height: 100, Format: "webp"},
+			wantW:  200,
+			wantH:  100,
+		},
+		{
+			name:   "explicit box crops to cover",
+			srcW:   800,
+			srcH:   400,
+			params: &ProcessingParams{Width: 150, Height: 150, Format: "webp"},
+			wantW:  150,
+			wantH:  150,
+		},
+		{
+			name:   "contain fits within box without cropping",
+			srcW:   800,
+			srcH:   400,
+			params: &ProcessingParams{Width: 200, Height: 200, Fit: "contain", Format: "webp"},
+			wantW:  200,
+			wantH:  100,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := p.Process(context.Background(), bytes.NewReader(encodePNG(tc.srcW, tc.srcH)), tc.params, "")
+			if err != nil {
+				t.Fatalf("Process failed: %v", err)
+			}
+			defer func() { _ = res.Data.Close() }()
+			if res.Metadata.Width != tc.wantW || res.Metadata.Height != tc.wantH {
+				t.Fatalf("got %dx%d, want %dx%d", res.Metadata.Width, res.Metadata.Height, tc.wantW, tc.wantH)
+			}
+		})
+	}
+}
+
+type noScanCache struct {
+	lenCalled  bool
+	sizeCalled bool
+	statsCalls int
+}
+
+func (c *noScanCache) Get(string) ([]byte, bool)               { return nil, false }
+func (c *noScanCache) Set(string, []byte, time.Duration) error { return nil }
+func (c *noScanCache) Delete(string)                           {}
+func (c *noScanCache) Clear()                                  {}
+func (c *noScanCache) Keys() []string                          { return nil }
+func (c *noScanCache) Size() int64                             { c.sizeCalled = true; return 0 }
+func (c *noScanCache) Len() int                                { c.lenCalled = true; return 0 }
+func (c *noScanCache) Stats() cache.CacheStats {
+	c.statsCalls++
+	return cache.NoCacheStats()
+}
+
+func TestRefreshCacheGauges_AvoidsLenScan(t *testing.T) {
+	fc := &noScanCache{}
+	p := NewVipsProcessor(10, 85, FormatWebP, 2048, 2048)
+	p.SetCache(fc)
+
+	p.refreshCacheGauges()
+	if fc.lenCalled || fc.sizeCalled {
+		t.Fatalf("refreshCacheGauges must not call Len() or Size() (len=%v size=%v)", fc.lenCalled, fc.sizeCalled)
+	}
+	if fc.statsCalls != 1 {
+		t.Fatalf("expected 1 Stats() call, got %d", fc.statsCalls)
 	}
 }

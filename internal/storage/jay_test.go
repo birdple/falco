@@ -400,3 +400,40 @@ func TestJayStorage_GetStats_HTTP(t *testing.T) {
 		t.Fatalf("bad stats: %+v", stats)
 	}
 }
+
+func TestJayStorage_GetStats_ReusesHTTPConnection(t *testing.T) {
+	var addrs []string
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addrs = append(addrs, r.RemoteAddr)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"bucket": "falco-images", "object_count": 3, "total_size_bytes": 512,
+		})
+	}))
+	srv.Start()
+
+	js := &JayStorage{
+		httpClient: newJayStatsClient(),
+		bucket:     "falco-images",
+		adminAddr:  srv.URL,
+		tokenID:    "tid-1",
+		tokenSec:   "secret-1",
+	}
+	t.Cleanup(func() { _ = js.Close(context.Background()) })
+
+	for range 3 {
+		stats, err := js.GetStats(context.Background())
+		if err != nil {
+			t.Fatalf("GetStats: %v", err)
+		}
+		if stats.TotalImages != 3 || stats.TotalSize != 512 {
+			t.Fatalf("bad stats: %+v", stats)
+		}
+	}
+	if len(addrs) != 3 {
+		t.Fatalf("expected 3 requests, got %d", len(addrs))
+	}
+	if addrs[0] != addrs[1] || addrs[1] != addrs[2] {
+		t.Fatalf("expected keep-alive connection reuse across GetStats calls, got remote addrs %v", addrs)
+	}
+}

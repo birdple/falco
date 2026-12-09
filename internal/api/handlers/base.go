@@ -32,6 +32,15 @@ const (
 	negativeCacheSize     = 2 * 1024 * 1024
 	negativeCacheCleanup  = 5 * time.Minute
 	proxyNegativeCacheTTL = 3 * time.Minute
+
+	// proxySourceCache caps how many fetched upstream originals stay in RAM
+	// so responsive widths (64/128/256/384/640) for the same URL share one
+	// external CDN fetch.
+	proxySourceCacheMinSize     = 16 * 1024 * 1024
+	proxySourceCacheMaxSize     = 64 * 1024 * 1024
+	proxySourceCacheDefaultSize = 32 * 1024 * 1024
+	proxySourceCacheCleanup     = 2 * time.Minute
+	proxySourceCacheTTL         = 5 * time.Minute
 )
 
 // Handler contains dependencies for all API handlers
@@ -48,11 +57,20 @@ type Handler struct {
 	// fetch, decode and encode.
 	sf singleflight.Group
 
+	// proxySourceSF deduplicates concurrent upstream fetches for the same raw
+	// URL across different output widths/formats.
+	proxySourceSF singleflight.Group
+
 	// negativeCache remembers recent upstream fetch failures (dead links,
 	// non-2xx, non-image content-type) so a broken URL isn't re-fetched on
 	// every single request. Separate from imageProcessor's image cache:
 	// different eviction/size semantics, and entries here are tiny.
 	negativeCache *cache.LRUCache
+
+	// proxySourceCache caches fetched upstream original image bytes briefly
+	// (bounded by config.Cache) so responsive width variants don't re-fetch
+	// the same external CDN asset. Nil when caching is disabled.
+	proxySourceCache *cache.LRUCache
 }
 
 // NewHandler creates a new handler instance
@@ -63,13 +81,25 @@ func NewHandler(
 	startTime time.Time,
 ) *Handler {
 	return &Handler{
-		config:         cfg,
-		storage:        storageBackend,
-		imageProcessor: imageProc,
-		startTime:      startTime,
-		httpClient:     newOutboundClient(),
-		negativeCache:  cache.NewLRUCache(negativeCacheSize, negativeCacheCleanup),
+		config:           cfg,
+		storage:          storageBackend,
+		imageProcessor:   imageProc,
+		startTime:        startTime,
+		httpClient:       newOutboundClient(),
+		negativeCache:    cache.NewLRUCache(negativeCacheSize, negativeCacheCleanup),
+		proxySourceCache: newProxySourceCache(cfg),
 	}
+}
+
+func newProxySourceCache(cfg *config.Config) *cache.LRUCache {
+	if cfg == nil || !cfg.CacheEnabled() {
+		return nil
+	}
+	size := int64(proxySourceCacheDefaultSize)
+	if cfg.Cache.SizeMB > 0 {
+		size = min(max(cfg.GetCacheSizeBytes()/4, proxySourceCacheMinSize), proxySourceCacheMaxSize)
+	}
+	return cache.NewLRUCache(size, proxySourceCacheCleanup)
 }
 
 // newOutboundClient is the client for proxy, watermark and upload-by-URL
@@ -88,6 +118,9 @@ const outboundFetchTimeout = 30 * time.Second
 func (h *Handler) Close() {
 	if h.negativeCache != nil {
 		h.negativeCache.Stop()
+	}
+	if h.proxySourceCache != nil {
+		h.proxySourceCache.Stop()
 	}
 }
 

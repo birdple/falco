@@ -176,24 +176,21 @@ func (p *VipsProcessor) Process(ctx context.Context, input io.Reader, params *Pr
 
 	processStart := time.Now()
 
-	// Loaded straight from the buffer already in memory: a Source over a
-	// bytes.Reader would pull the same bytes through cgo read callbacks.
-	img, err := vips.NewImageFromBuffer(inputData, nil)
+	img, thumbnailed, err := p.loadImageForProcessing(inputData, params)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load image: %w", err)
+		return nil, err
 	}
 	defer img.Close()
 
-	if !allowedLoaders[img.Format()] {
-		return nil, fmt.Errorf("%w: %s", ErrUnsupportedInput, img.Format())
-	}
-	if err := p.checkPixels(img, "input"); err != nil {
-		return nil, err
-	}
-
 	// Apply transformations
-	if err := p.applyTransformations(img, params); err != nil {
-		return nil, fmt.Errorf("failed to apply transformations: %w", err)
+	if thumbnailed {
+		if err := p.applyPostResizeTransformations(img, params); err != nil {
+			return nil, fmt.Errorf("failed to apply transformations: %w", err)
+		}
+	} else {
+		if err := p.applyTransformations(img, params); err != nil {
+			return nil, fmt.Errorf("failed to apply transformations: %w", err)
+		}
 	}
 	// Padding grows the canvas after every resize limit has been applied, so
 	// the output is checked on its own.
@@ -269,6 +266,15 @@ func (p *VipsProcessor) applyTransformations(img *vips.Image, params *Processing
 	if err := p.applyResize(img, params); err != nil {
 		return err
 	}
+	return p.applyPostResizeTransformations(img, params)
+}
+
+// applyPostResizeTransformations runs the pipeline stages after geometry and
+// resizing: max-dimensions guard, colour adjustments, padding and watermark.
+func (p *VipsProcessor) applyPostResizeTransformations(img *vips.Image, params *ProcessingParams) error {
+	if err := p.enforceMaxDimensions(img); err != nil {
+		return err
+	}
 	if err := applyColorAdjustments(img, params); err != nil {
 		return err
 	}
@@ -276,6 +282,121 @@ func (p *VipsProcessor) applyTransformations(img *vips.Image, params *Processing
 		return err
 	}
 	return applyWatermark(img, params)
+}
+
+// loadImageForProcessing validates the header (loader allowlist + input pixel
+// ceiling) and uses vips.NewThumbnailBuffer for shrink-on-load when no
+// pre-resize geometry ops or positional crops are requested.
+func (p *VipsProcessor) loadImageForProcessing(inputData []byte, params *ProcessingParams) (*vips.Image, bool, error) {
+	// Loaded straight from the buffer already in memory: a Source over a
+	// bytes.Reader would pull the same bytes through cgo read callbacks.
+	img, err := vips.NewImageFromBuffer(inputData, nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to load image: %w", err)
+	}
+
+	if !allowedLoaders[img.Format()] {
+		format := img.Format()
+		img.Close()
+		return nil, false, fmt.Errorf("%w: %s", ErrUnsupportedInput, format)
+	}
+	if err := p.checkPixels(img, "input"); err != nil {
+		img.Close()
+		return nil, false, err
+	}
+
+	if canShrinkOnLoad(img.Format(), params) {
+		targetW, opts := p.thumbnailBufferParams(params)
+		thumb, thumbErr := vips.NewThumbnailBuffer(inputData, targetW, opts)
+		if thumbErr == nil {
+			img.Close()
+			return thumb, true, nil
+		}
+	}
+
+	return img, false, nil
+}
+
+func canShrinkOnLoad(format vips.ImageType, params *ProcessingParams) bool {
+	if format == vips.ImageTypeGif {
+		return false
+	}
+	if params.TrimEnabled || params.CropW > 0 || params.CropH > 0 || params.Flip != "" || params.Rotate != 0 {
+		return false
+	}
+	if params.Width == 0 && params.Height == 0 {
+		return false
+	}
+	if params.Fit == "fill" {
+		return false
+	}
+	if params.Width > 0 && params.Height > 0 {
+		if _, isPositional := gravityAnchor(params.Gravity); isPositional {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *VipsProcessor) thumbnailBufferParams(params *ProcessingParams) (int, *vips.ThumbnailBufferOptions) {
+	maxW, maxH := p.maxDimensions.width, p.maxDimensions.height
+	unbounded := 10_000_000
+
+	switch {
+	case params.Width > 0 && params.Height == 0:
+		targetW := params.Width
+		if maxW > 0 && targetW > maxW {
+			targetW = maxW
+		}
+		boundH := maxH
+		if boundH <= 0 {
+			boundH = unbounded
+		}
+		return targetW, &vips.ThumbnailBufferOptions{
+			Height:   boundH,
+			Size:     vips.SizeDown,
+			NoRotate: params.SkipAutoOrient,
+		}
+	case params.Width == 0 && params.Height > 0:
+		targetH := params.Height
+		if maxH > 0 && targetH > maxH {
+			targetH = maxH
+		}
+		boundW := maxW
+		if boundW <= 0 {
+			boundW = unbounded
+		}
+		return boundW, &vips.ThumbnailBufferOptions{
+			Height:   targetH,
+			Size:     vips.SizeDown,
+			NoRotate: params.SkipAutoOrient,
+		}
+	default:
+		targetW, targetH := params.Width, params.Height
+		if maxW > 0 && targetW > maxW {
+			scale := float64(maxW) / float64(targetW)
+			targetW = maxW
+			targetH = max(1, int(float64(targetH)*scale))
+		}
+		if maxH > 0 && targetH > maxH {
+			scale := float64(maxH) / float64(targetH)
+			targetH = maxH
+			targetW = max(1, int(float64(targetW)*scale))
+		}
+		if params.Fit == "contain" {
+			return targetW, &vips.ThumbnailBufferOptions{
+				Height:   targetH,
+				Size:     vips.SizeDown,
+				NoRotate: params.SkipAutoOrient,
+			}
+		}
+		return targetW, &vips.ThumbnailBufferOptions{
+			Height:   targetH,
+			Size:     vips.SizeBoth,
+			Crop:     interestingForGravity(params.Gravity),
+			NoRotate: params.SkipAutoOrient,
+		}
+	}
 }
 
 // defaultTrimThreshold is the channel distance used when trimming is requested
@@ -409,13 +530,7 @@ func smartResize(img *vips.Image, params *ProcessingParams) error {
 		return positionalCrop(img, width, height, anchor)
 	}
 
-	interesting := vips.InterestingCentre
-	switch params.Gravity {
-	case "smart", "attention":
-		interesting = vips.InterestingAttention
-	case "entropy":
-		interesting = vips.InterestingEntropy
-	}
+	interesting := interestingForGravity(params.Gravity)
 
 	if err := img.ThumbnailImage(width, &vips.ThumbnailImageOptions{
 		Height: height,
@@ -425,6 +540,17 @@ func smartResize(img *vips.Image, params *ProcessingParams) error {
 		return fmt.Errorf("smart resize failed: %w", err)
 	}
 	return nil
+}
+
+func interestingForGravity(gravity string) vips.Interesting {
+	switch gravity {
+	case "smart", "attention":
+		return vips.InterestingAttention
+	case "entropy":
+		return vips.InterestingEntropy
+	default:
+		return vips.InterestingCentre
+	}
 }
 
 // anchor is a gravity expressed as the fraction of the leftover pixels that
@@ -825,14 +951,16 @@ func (p *VipsProcessor) encodeImage(img *vips.Image, format ImageFormat, quality
 	case FormatWebP:
 		// WebP. Effort is configurable (SetWebPEffort) rather than libwebp's
 		// max, which encodes much slower for a marginal gain. MinSize is
-		// omitted: on real box art it saves no bytes and costs CPU.
+		// omitted, and Mixed is restricted to near-lossless/lossless (>= 95):
+		// enabling Mixed on standard lossy encodes (q=85) evaluates both lossy
+		// and lossless per tile for ~2x CPU cost.
 		err = img.WebpsaveTarget(target, &vips.WebpsaveTargetOptions{
 			Q:              quality,
 			Lossless:       quality == 100,                 // Lossless if quality is 100
 			NearLossless:   quality >= 95 && quality < 100, // Near-lossless for very high quality
 			Effort:         p.webpEffort,
-			SmartSubsample: quality >= 80, // Better chroma subsampling for high quality
-			Mixed:          quality >= 80, // Allow mixed lossy/lossless encoding
+			SmartSubsample: quality >= 90, // High-quality chroma subsampling for top qualities
+			Mixed:          quality >= 95, // Mixed lossy/lossless only at near-lossless tiers
 			Keep:           keep,
 		})
 	case FormatHEIC:
@@ -932,22 +1060,26 @@ func (p *VipsProcessor) determineOutputFormat(params *ProcessingParams) ImageFor
 	return p.defaultFormat
 }
 
-// cacheGaugeInterval is how often the cache size gauges are refreshed. Reading
-// them is not free — on Redis, Len() is a full SCAN of the keyspace — so they
-// are sampled rather than recomputed on every cache fill.
+// cacheGaugeInterval is how often the cache size gauges are refreshed.
 const cacheGaugeInterval = 10 * time.Second
 
 // refreshCacheGauges updates the cache size gauges at most once per
-// cacheGaugeInterval.
+// cacheGaugeInterval using Stats() instead of Len()/Size(), avoiding full
+// keyspace SCAN calls on Redis backends.
 func (p *VipsProcessor) refreshCacheGauges() {
 	now := time.Now().UnixNano()
 	last := p.gaugesRefreshedAt.Load()
 	if now-last < int64(cacheGaugeInterval) || !p.gaugesRefreshedAt.CompareAndSwap(last, now) {
 		return
 	}
+	stats := p.cache.Stats()
 	m := metrics.Default()
-	m.CacheSize.Set(float64(p.cache.Size()))
-	m.CacheItemCount.Set(float64(p.cache.Len()))
+	if stats.Size >= 0 {
+		m.CacheSize.Set(float64(stats.Size))
+	}
+	if stats.ItemCount >= 0 {
+		m.CacheItemCount.Set(float64(stats.ItemCount))
+	}
 }
 
 // GenerateCacheKey builds a deterministic cache key from an object key and
