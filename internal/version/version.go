@@ -7,7 +7,7 @@ package version
 
 var (
 	// Version is the semantic version of the service.
-	Version = "1.0.10"
+	Version = "1.0.11"
 	// Commit is the short git SHA baked in at build time.
 	Commit = "dev"
 )
