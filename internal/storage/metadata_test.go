@@ -119,10 +119,11 @@ func TestMetadataEncoder_RoundTrip_OwnershipAndCacheFields(t *testing.T) {
 
 	encoded, err := encoder.Encode(original)
 	require.NoError(t, err)
-	// Same keys jay writes, so both backends store an object the same way.
+	// Same logical keys jay writes (jay's native protocol carries x-amz-meta- explicitly;
+	// S3/R2 SDK adds x-amz-meta- on the wire).
 	jay := metaToMap(original)
 	for _, k := range []string{"id", "maxage", "smaxage", "owner-id"} {
-		assert.Equal(t, jay[k], encoded[k], "key %q", k)
+		assert.Equal(t, jay[jayMetaPrefix+k], encoded[k], "key %q", k)
 	}
 
 	decoded, err := encoder.Decode(encoded)

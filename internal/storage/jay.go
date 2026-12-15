@@ -366,51 +366,60 @@ func (s *JayStorage) GetStats(ctx context.Context) (*StorageStats, error) {
 
 // --- metadata mapping ---
 
+const jayMetaPrefix = "x-amz-meta-"
+
 func metaToMap(m *ImageMetadata) map[string]string {
 	out := map[string]string{
-		"id":            m.ID,
-		"original-name": m.OriginalName,
-		"format":        m.Format,
-		"width":         strconv.Itoa(m.Width),
-		"height":        strconv.Itoa(m.Height),
-		"content-type":  m.ContentType,
-		"created-at":    m.CreatedAt.Format(time.RFC3339),
+		jayMetaPrefix + "id":            m.ID,
+		jayMetaPrefix + "original-name": m.OriginalName,
+		jayMetaPrefix + "format":        m.Format,
+		jayMetaPrefix + "width":         strconv.Itoa(m.Width),
+		jayMetaPrefix + "height":        strconv.Itoa(m.Height),
+		jayMetaPrefix + "content-type":  m.ContentType,
+		jayMetaPrefix + "created-at":    m.CreatedAt.Format(time.RFC3339),
 	}
 	if m.MaxAge > 0 {
-		out["maxage"] = strconv.Itoa(m.MaxAge)
+		out[jayMetaPrefix+"maxage"] = strconv.Itoa(m.MaxAge)
 	}
 	if m.SMaxAge > 0 {
-		out["smaxage"] = strconv.Itoa(m.SMaxAge)
+		out[jayMetaPrefix+"smaxage"] = strconv.Itoa(m.SMaxAge)
 	}
 	if m.OwnerID != "" {
-		out["owner-id"] = m.OwnerID
+		out[jayMetaPrefix+"owner-id"] = m.OwnerID
 	}
 	return out
 }
 
+func jayMetaValue(m map[string]string, key string) string {
+	if v, ok := m[jayMetaPrefix+key]; ok {
+		return v
+	}
+	return m[key]
+}
+
 func mapToMeta(m map[string]string, size int64, etag string) *ImageMetadata {
 	im := &ImageMetadata{
-		ID:           m["id"],
-		OriginalName: m["original-name"],
-		Format:       m["format"],
-		ContentType:  m["content-type"],
+		ID:           jayMetaValue(m, "id"),
+		OriginalName: jayMetaValue(m, "original-name"),
+		Format:       jayMetaValue(m, "format"),
+		ContentType:  jayMetaValue(m, "content-type"),
 		Size:         size,
 		ETag:         etag,
-		OwnerID:      m["owner-id"],
+		OwnerID:      jayMetaValue(m, "owner-id"),
 	}
-	if w, err := strconv.Atoi(m["width"]); err == nil {
+	if w, err := strconv.Atoi(jayMetaValue(m, "width")); err == nil {
 		im.Width = w
 	}
-	if h, err := strconv.Atoi(m["height"]); err == nil {
+	if h, err := strconv.Atoi(jayMetaValue(m, "height")); err == nil {
 		im.Height = h
 	}
-	if ma, err := strconv.Atoi(m["maxage"]); err == nil {
+	if ma, err := strconv.Atoi(jayMetaValue(m, "maxage")); err == nil {
 		im.MaxAge = ma
 	}
-	if sm, err := strconv.Atoi(m["smaxage"]); err == nil {
+	if sm, err := strconv.Atoi(jayMetaValue(m, "smaxage")); err == nil {
 		im.SMaxAge = sm
 	}
-	if t, err := time.Parse(time.RFC3339, m["created-at"]); err == nil {
+	if t, err := time.Parse(time.RFC3339, jayMetaValue(m, "created-at")); err == nil {
 		im.CreatedAt = t
 	}
 	return im

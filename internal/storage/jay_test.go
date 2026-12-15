@@ -104,8 +104,11 @@ func TestJayStorage_Store_Success(t *testing.T) {
 	if gotSize != 100 {
 		t.Fatalf("wrong size: %d", gotSize)
 	}
-	if gotMeta["id"] != "img-1" || gotMeta["format"] != "jpeg" {
-		t.Fatalf("metadata not mapped correctly: %+v", gotMeta)
+	if gotMeta[jayMetaPrefix+"id"] != "img-1" || gotMeta[jayMetaPrefix+"format"] != "jpeg" {
+		t.Fatalf("metadata not mapped with x-amz-meta- prefix: %+v", gotMeta)
+	}
+	if _, legacy := gotMeta["id"]; legacy {
+		t.Fatalf("expected no unprefixed legacy keys in Store output: %+v", gotMeta)
 	}
 }
 
@@ -435,5 +438,74 @@ func TestJayStorage_GetStats_ReusesHTTPConnection(t *testing.T) {
 	}
 	if addrs[0] != addrs[1] || addrs[1] != addrs[2] {
 		t.Fatalf("expected keep-alive connection reuse across GetStats calls, got remote addrs %v", addrs)
+	}
+}
+
+func TestJayStorage_MapToMeta_LegacyUnprefixedFallback(t *testing.T) {
+	created := time.Date(2026, 4, 8, 12, 0, 0, 0, time.UTC)
+	legacy := map[string]string{
+		"id":            "leg-1",
+		"original-name": "legacy.jpg",
+		"format":        "jpeg",
+		"width":         "800",
+		"height":        "600",
+		"content-type":  "image/jpeg",
+		"created-at":    created.Format(time.RFC3339),
+		"maxage":        "300",
+		"smaxage":       "600",
+		"owner-id":      "owner-legacy",
+	}
+
+	got := mapToMeta(legacy, 99, "etag-leg")
+	if got.ID != "leg-1" || got.OriginalName != "legacy.jpg" || got.Format != "jpeg" ||
+		got.Width != 800 || got.Height != 600 || got.ContentType != "image/jpeg" ||
+		got.MaxAge != 300 || got.SMaxAge != 600 || got.OwnerID != "owner-legacy" ||
+		!got.CreatedAt.Equal(created) || got.Size != 99 || got.ETag != "etag-leg" {
+		t.Fatalf("legacy unprefixed metadata not decoded properly: %+v", got)
+	}
+
+	fc := &fakeJayClient{
+		getFn: func(_ context.Context, _, _ string) (*jayclient.GetResult, error) {
+			return &jayclient.GetResult{
+				ContentType: "image/jpeg", Size: 99, ETag: "etag-leg",
+				Metadata: legacy,
+				Body:     io.NopCloser(bytes.NewReader([]byte("x"))),
+			}, nil
+		},
+		headFn: func(_ context.Context, _, _ string) (*jayclient.ObjectInfo, error) {
+			return &jayclient.ObjectInfo{
+				ContentType: "image/jpeg", Size: 99, ETag: "etag-leg",
+				Metadata: legacy,
+			}, nil
+		},
+	}
+	js := newJayStorageWithClient(fc, "falco-images")
+	rc, rm, err := js.Retrieve(context.Background(), "leg-1")
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	_ = rc.Close()
+	if rm.ID != "leg-1" || rm.OwnerID != "owner-legacy" || rm.MaxAge != 300 {
+		t.Fatalf("Retrieve lost legacy metadata: %+v", rm)
+	}
+	sm, err := js.Stat(context.Background(), "leg-1")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if sm.ID != "leg-1" || sm.OwnerID != "owner-legacy" || sm.SMaxAge != 600 {
+		t.Fatalf("Stat lost legacy metadata: %+v", sm)
+	}
+}
+
+func TestJayStorage_MapToMeta_PrefixedWinsOverLegacy(t *testing.T) {
+	both := map[string]string{
+		"id":                       "old-id",
+		jayMetaPrefix + "id":       "new-id",
+		"owner-id":                 "old-owner",
+		jayMetaPrefix + "owner-id": "new-owner",
+	}
+	got := mapToMeta(both, 10, "e")
+	if got.ID != "new-id" || got.OwnerID != "new-owner" {
+		t.Fatalf("expected x-amz-meta- to take precedence over legacy key, got %+v", got)
 	}
 }
