@@ -246,9 +246,10 @@ func readRawBody(r *http.Request, query url.Values, contentType string) (uploadP
 		format:   query.Get("format"),
 	}
 
-	if contentType == "application/octet-stream" {
+	switch contentType {
+	case "application/octet-stream":
 		payload.filename = "file.bin"
-	} else if contentType == "application/pdf" {
+	case "application/pdf":
 		payload.filename = "file.pdf"
 	}
 	if raw := query.Get("quality"); raw != "" {

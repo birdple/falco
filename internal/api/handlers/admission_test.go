@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func TestMultipartFileLimit(t *testing.T) {
 		if err := writer.Close(); err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest("POST", "/", &body)
+		req := httptest.NewRequest(http.MethodPost, "/", &body)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
 		payload, fe := readMultipartBody(req, limit)
 		if size == limit && (fe != nil || len(payload.data) != limit) {

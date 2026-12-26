@@ -178,11 +178,11 @@ func TestDeliveryCancellationAndMetadataOnly(t *testing.T) {
 	<-done
 	require.Eventually(t, func() bool { return s.active.Load() == 0 }, time.Second, time.Millisecond)
 	head := httptest.NewRecorder()
-	r.ServeHTTP(head, httptest.NewRequest("HEAD", "/api/v1/images/photo", nil))
+	r.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/api/v1/images/photo", nil))
 	require.Equal(t, 200, head.Code)
 	tag := head.Header().Get("ETag")
 	require.NotEmpty(t, tag)
-	req := httptest.NewRequest("GET", "/api/v1/images/photo", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/images/photo", nil)
 	req.Header.Set("If-None-Match", tag)
 	out := httptest.NewRecorder()
 	r.ServeHTTP(out, req)

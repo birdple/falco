@@ -466,7 +466,7 @@ func (v *validator) validateProcessing(config *Config) error {
 		}
 	}
 	if config.Processing.MemoryMB > 0 && (config.Processing.MaxFileSizeMB > config.Processing.MemoryMB || config.Processing.MaxSourceSizeMB > config.Processing.MemoryMB || config.Processing.MemoryMB < 10) {
-		return fmt.Errorf("processing memory must cover upload, storage source and proxy limits")
+		return errors.New("processing memory must cover upload, storage source and proxy limits")
 	}
 
 	if config.Processing.MaxMegapixels < 0 {

@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -603,7 +603,7 @@ func TestJayListChecksFinalPage(t *testing.T) {
 		if calls == 1 {
 			n--
 		}
-		return &jayclient.ListResult{Objects: entries[:n], IsTruncated: calls <= MaxFullListingObjects/DefaultListPageSize, NextStartAfter: fmt.Sprint(calls)}, nil
+		return &jayclient.ListResult{Objects: entries[:n], IsTruncated: calls <= MaxFullListingObjects/DefaultListPageSize, NextStartAfter: strconv.Itoa(calls)}, nil
 	}}
 	got, err := newJayStorageWithClient(fc, "bk").List(t.Context(), "")
 	if got != nil || !errors.Is(err, ErrListingTooLarge) {

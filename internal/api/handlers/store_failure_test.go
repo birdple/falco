@@ -33,7 +33,7 @@ func (s failingStore) Store(context.Context, string, io.Reader, *storage.ImageMe
 type imageTransport struct{ image []byte }
 
 func (t imageTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"image/jpeg"}}, Body: io.NopCloser(bytes.NewReader(t.image)), ContentLength: int64(len(t.image))}, nil
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/jpeg"}}, Body: io.NopCloser(bytes.NewReader(t.image)), ContentLength: int64(len(t.image))}, nil
 }
 
 func TestStoreFailuresSurfaceWithoutBackendDetails(t *testing.T) {
@@ -64,7 +64,7 @@ func TestStoreFailuresSurfaceWithoutBackendDetails(t *testing.T) {
 				t.Fatalf("upload: %d %s", w.Code, w.Body.String())
 			}
 			h.httpClient = &http.Client{Transport: imageTransport{image}}
-			req := httptest.NewRequest("POST", "/api/v1/update", strings.NewReader(`{"url":"https://example.com/a.jpg","bucket":"broken","key":"k","quality":80}`))
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/update", strings.NewReader(`{"url":"https://example.com/a.jpg","bucket":"broken","key":"k","quality":80}`))
 			req = req.WithContext(apimw.WithScope(req.Context(), &apimw.APIScope{IsAdmin: true}))
 			w = httptest.NewRecorder()
 			h.HandleUpdate(w, req)
@@ -110,7 +110,7 @@ func TestAdminUpdatePreservesOwnerAndRequiresStat(t *testing.T) {
 	h.httpClient = &http.Client{Transport: imageTransport{image}}
 	for _, failure := range []error{storage.ErrStorageUnavailable, nil} {
 		tracked.fail = failure
-		req := httptest.NewRequest("POST", "/api/v1/update", strings.NewReader(`{"url":"https://example.com/a.jpg","bucket":"observed","key":"k","quality":80}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/update", strings.NewReader(`{"url":"https://example.com/a.jpg","bucket":"observed","key":"k","quality":80}`))
 		req.Header.Set("X-Owner-Id", "another-owner")
 		w := httptest.NewRecorder()
 		h.HandleUpdate(w, req.WithContext(apimw.WithScope(req.Context(), admin)))
@@ -138,7 +138,7 @@ func TestPurgeFailureReportsPartialCount(t *testing.T) {
 	defer h.Close()
 	h.imageProcessor = partialPurge{h.imageProcessor}
 	for _, suffix := range []string{"", "?key=k"} {
-		req := httptest.NewRequest("DELETE", "/api/v1/cache"+suffix, nil)
+		req := httptest.NewRequest(http.MethodDelete, "/api/v1/cache"+suffix, nil)
 		w := httptest.NewRecorder()
 		h.HandleCachePurge(w, req)
 		if w.Code != 503 || !strings.Contains(w.Body.String(), `"success":false`) || !strings.Contains(w.Body.String(), `"purged":2`) {

@@ -149,6 +149,7 @@ func (r *RedisCache) PurgeMatching(match func(string) bool) (int, error) {
 	}
 }
 
+// Clear removes Falco cache entries and logs incomplete operations.
 func (r *RedisCache) Clear() {
 	if _, err := r.PurgeMatching(func(string) bool { return true }); err != nil {
 		logger.Warn().Err(err).Msg("Redis cache clear incomplete")

@@ -1134,6 +1134,7 @@ func (p *VipsProcessor) PurgeChecked(objectKeys ...string) (int, error) {
 	return removed, nil
 }
 
+// PurgeCache removes cached entries and returns the confirmed count.
 func (p *VipsProcessor) PurgeCache() int {
 	n, err := p.PurgeChecked()
 	if err != nil {
