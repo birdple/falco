@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/cshum/vipsgen/vips"
+	"github.com/cshum/vipsgen/v2/vips"
 )
 
 // TestMain starts libvips once for the tests that run the real processor.

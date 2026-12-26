@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cshum/vipsgen/vips"
+	"github.com/cshum/vipsgen/v2/vips"
 	"github.com/stretchr/testify/require"
 
 	"github.com/birdple/falco/internal/config"
@@ -26,7 +26,7 @@ func jpegWithEXIF(t *testing.T) []byte {
 	require.NoError(t, err)
 	defer img.Close()
 	img.SetString(probeField, "camera gps probe")
-	data, err := img.JpegsaveBuffer(&vips.JpegsaveBufferOptions{Q: 90, Keep: vips.KeepAll})
+	data, err := img.JpegsaveBuffer(&vips.JpegsaveBufferOptions{Q: 90, Keep: vips.Ptr(vips.KeepAll)})
 	require.NoError(t, err)
 	return data
 }

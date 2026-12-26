@@ -52,13 +52,13 @@ For what it deliberately does *not* do — and how it compares to imgproxy — s
 
 ## Requirements
 
-Falco uses bindings generated against libvips **8.18**. The release build
-also tests them with **8.19** on macOS. Ubuntu 24.04 ships 8.15 and Debian
-trixie 8.16; neither works. The container image includes libvips.
+Falco requires libvips **8.19**, using vipsgen bindings generated for that
+version. The container image includes it. Linux binaries use Debian sid for
+glibc and Alpine 3.25 for musl.
 
 ```bash
-sudo apt install libvips-dev   # Debian/Ubuntu 26.04+
-apk add vips-dev               # Alpine
+sudo apt install libvips-dev   # Debian sid, check the installed version
+apk add vips-dev               # Alpine 3.25
 brew install vips              # macOS
 ```
 

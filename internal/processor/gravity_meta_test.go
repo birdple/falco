@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cshum/vipsgen/vips"
+	"github.com/cshum/vipsgen/v2/vips"
 )
 
 // newBandedImage builds an image whose top half is one colour and bottom half

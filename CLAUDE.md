@@ -328,9 +328,9 @@ cada paso se puede correr a mano:
 | `release.yml` | tag `v*` | corre `ci.yml` entero primero; después imagen multi-arch a `ghcr.io/birdple/falco`, cinco binarios y el release de GitHub |
 | `pages.yml` | push a `main` con cambios en `site/` | publica el sitio de docs |
 
-Los jobs de Go corren dentro de `ubuntu:26.04`: es la primera LTS con libvips
-**8.18** en apt, que es la que exige `vipsgen/vips`. El `ubuntu-latest` del runner
-trae 8.15 y no compila.
+Los jobs de Go usan `debian:sid`, cuyo paquete `libvips-dev` proporciona
+libvips **8.19**, requerida por los bindings de `vipsgen/v2/vips`. La imagen
+de ejecución y el binario musl usan Alpine 3.25.
 
 ```bash
 scripts/release-binary.sh 0.13.0 abc1234 dist      # nativo, con la libvips del host

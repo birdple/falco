@@ -1,16 +1,16 @@
 # ----------------------------------------
 # Build stage
 # ----------------------------------------
-# Alpine 3.24 is pinned explicitly (not the Go image's floating "alpine") so the
+# Alpine 3.25 is pinned explicitly (not the Go image's floating "alpine") so the
 # builder and the runtime are always the same Alpine release, and both images
 # are pinned by digest so a rebuild of the same commit uses the same bases.
 # Dependabot proposes digest bumps.
-FROM golang:1.27-alpine3.24@sha256:8a5910f31396cd4d89662f56c68b3ae31d374308270a1c3bd96672ee5ed43414 AS builder
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 # Build dependencies for CGO against libvips:
 # - gcc, g++, musl-dev: the C/C++ toolchain CGO needs
-# - vips-dev: libvips and its headers; github.com/cshum/vipsgen needs 8.18.x,
-#   which Alpine 3.24 ships in community (enabled by default)
+# - vips-dev: libvips and its headers; github.com/cshum/vipsgen needs 8.19.x,
+#   which Alpine 3.25 ships in community (enabled by default)
 # - pkgconf: pkg-config, to locate the libraries
 RUN apk add --no-cache \
         gcc \
@@ -60,7 +60,7 @@ RUN set -eux; \
 # ----------------------------------------
 # Same Alpine release as the builder, so the runtime libvips matches (ABI) the
 # vips-dev the binary was compiled against.
-FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # Runtime dependencies:
 # - ca-certificates: TLS roots for jay/S3 and the proxy's outbound fetches

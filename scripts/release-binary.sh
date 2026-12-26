@@ -40,15 +40,13 @@ fi
 NAME="falco_${VERSION}_${GOOS}_${GOARCH}${LIBC}"
 STAGE="${DIST}/${NAME}"
 
-# vipsgen 1.3 generates bindings against 8.18. Falco also exercises those
-# bindings against 8.19 in its macOS release build. Keep this allowlist
-# explicit until another libvips version is verified.
+# vipsgen v2 uses bindings generated for libvips 8.19.
 VIPS_VERSION="$(pkg-config --modversion vips)"
 echo "==> libvips ${VIPS_VERSION} — target ${NAME}"
 case "$VIPS_VERSION" in
-  8.18.*|8.19.*) ;;
+  8.19.*) ;;
   *)
-    echo "libvips ${VIPS_VERSION} is unsupported: Falco verifies 8.18.x and 8.19.x" >&2
+    echo "libvips ${VIPS_VERSION} is unsupported: Falco requires 8.19.x" >&2
     exit 1
     ;;
 esac

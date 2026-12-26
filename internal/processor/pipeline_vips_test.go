@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/birdple/falco/internal/cache"
-	"github.com/cshum/vipsgen/vips"
+	"github.com/cshum/vipsgen/v2/vips"
 )
 
 // These tests run the real libvips pipeline and look at pixels. Everything

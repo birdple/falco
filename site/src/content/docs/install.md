@@ -30,13 +30,12 @@ for a compose file worth copying.
 ## Prebuilt binaries
 
 Every release attaches five archives. They are **not static**: each one needs
-libvips installed on the host. Linux releases are built against 8.18 and
-macOS releases against 8.19. The two Linux builds are not
+libvips 8.19 installed on the host. The two Linux builds are not
 interchangeable — one links against glibc's libvips and the other against musl's.
 
 | Archive | For |
 |---|---|
-| `falco_<version>_linux_amd64.tar.gz` | Linux glibc (Debian, Ubuntu, Fedora…), x86-64 |
+| `falco_<version>_linux_amd64.tar.gz` | Linux glibc, built on Debian sid, x86-64 |
 | `falco_<version>_linux_arm64.tar.gz` | Linux glibc, ARM64 |
 | `falco_<version>_linux_amd64_musl.tar.gz` | Alpine and other musl distributions, x86-64 |
 | `falco_<version>_linux_arm64_musl.tar.gz` | Alpine, ARM64 |
@@ -45,7 +44,7 @@ interchangeable — one links against glibc's libvips and the other against musl
 Install libvips first:
 
 ```bash
-sudo apt install libvips42t64   # Debian/Ubuntu 26.04 or newer
+sudo apt install libvips42t64   # Debian sid, verify libvips 8.19 is available
 apk add vips                 # Alpine
 brew install vips            # macOS
 ```
@@ -64,10 +63,11 @@ runtime, so the release does not take that on faith. Checksums are in
 `checksums.txt` on the release page.
 
 :::caution[libvips version]
-Falco uses `github.com/cshum/vipsgen/vips`, whose bindings are generated against
-libvips **8.18**. Falco tests the bindings against **8.19** on macOS as well.
-Older versions do not compile. Install the same libvips series used to build
-the binary. Ubuntu 24.04 ships 8.15 and Debian trixie 8.16; neither works.
+Falco uses `github.com/cshum/vipsgen/v2/vips`, whose bindings are generated
+for libvips **8.19**. Install the matching libvips version for the binary.
+The glibc build uses Debian sid, an unstable distribution with a recent
+glibc. Older distributions may not run that binary. The musl build uses
+Alpine 3.25. The container image includes its own runtime libraries.
 :::
 
 ## From source
@@ -77,7 +77,7 @@ git clone https://github.com/birdple/falco.git
 cd falco
 
 # Development headers, not just the runtime library
-sudo apt install libvips-dev   # Debian/Ubuntu 26.04+
+sudo apt install libvips-dev   # Debian sid, verify libvips 8.19 is available
 apk add vips-dev               # Alpine
 brew install vips              # macOS ships both
 

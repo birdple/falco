@@ -18,7 +18,7 @@ import (
 	"github.com/birdple/falco/internal/cache"
 	"github.com/birdple/falco/internal/pkg/logger"
 	"github.com/birdple/falco/internal/pkg/metrics"
-	"github.com/cshum/vipsgen/vips"
+	"github.com/cshum/vipsgen/v2/vips"
 )
 
 // bufferPool is a pool of byte buffers to reduce allocations during image encoding.
@@ -422,7 +422,7 @@ func applyGeometry(img *vips.Image, params *ProcessingParams) error {
 		}
 		// A trim that finds nothing is not an error: the image simply has no
 		// uniform border to remove.
-		left, top, width, height, err := img.FindTrim(&vips.FindTrimOptions{Threshold: threshold})
+		left, top, width, height, err := img.FindTrim(&vips.FindTrimOptions{Threshold: vips.Ptr(threshold)})
 		if err == nil && width > 0 && height > 0 {
 			if err := img.ExtractArea(left, top, width, height); err != nil {
 				return fmt.Errorf("trim extract failed: %w", err)
@@ -599,7 +599,7 @@ func positionalCrop(img *vips.Image, width, height int, at anchor) error {
 	// Cover: the larger of the two ratios, so neither axis falls short of the
 	// box and there is something to crop away on the other one.
 	scale := max(float64(width)/float64(srcW), float64(height)/float64(srcH))
-	if err := img.Resize(scale, &vips.ResizeOptions{Kernel: vips.KernelLanczos3}); err != nil {
+	if err := img.Resize(scale, &vips.ResizeOptions{Kernel: vips.Ptr(vips.KernelLanczos3)}); err != nil {
 		return fmt.Errorf("positional crop: resize failed: %w", err)
 	}
 
@@ -935,7 +935,7 @@ func (p *VipsProcessor) encodeImage(img *vips.Image, format ImageFormat, quality
 			TrellisQuant:       quality >= 80, // Better compression for high quality
 			OvershootDeringing: quality >= 80, // Reduce compression artifacts
 			OptimizeScans:      true,          // Optimize progressive scan order
-			Keep:               keep,
+			Keep:               vips.Ptr(keep),
 		})
 	case FormatPNG:
 		// PNG compression level (0-9)
@@ -948,8 +948,8 @@ func (p *VipsProcessor) encodeImage(img *vips.Image, format ImageFormat, quality
 		// image in memory, and Adam7 makes the file larger for a progressive
 		// display browsers barely use.
 		err = img.PngsaveTarget(target, &vips.PngsaveTargetOptions{
-			Compression: compression,
-			Keep:        keep,
+			Compression: vips.Ptr(compression),
+			Keep:        vips.Ptr(keep),
 		})
 	case FormatWebP:
 		// WebP. Effort is configurable (SetWebPEffort) rather than libwebp's
@@ -958,21 +958,21 @@ func (p *VipsProcessor) encodeImage(img *vips.Image, format ImageFormat, quality
 		// enabling Mixed on standard lossy encodes (q=85) evaluates both lossy
 		// and lossless per tile for ~2x CPU cost.
 		err = img.WebpsaveTarget(target, &vips.WebpsaveTargetOptions{
-			Q:              quality,
+			Q:              vips.Ptr(quality),
 			Lossless:       quality == 100,                 // Lossless if quality is 100
 			NearLossless:   quality >= 95 && quality < 100, // Near-lossless for very high quality
-			Effort:         p.webpEffort,
+			Effort:         vips.Ptr(p.webpEffort),
 			SmartSubsample: quality >= 90, // High-quality chroma subsampling for top qualities
 			Mixed:          quality >= 95, // Mixed lossy/lossless only at near-lossless tiers
-			Keep:           keep,
+			Keep:           vips.Ptr(keep),
 		})
 	case FormatHEIC:
 		// HEIC with optimization
 		err = img.HeifsaveTarget(target, &vips.HeifsaveTargetOptions{
 			Q:        quality,
 			Lossless: quality == 100, // Lossless if quality is 100
-			Effort:   8,              // Encoding effort (0-9, higher=slower but better)
-			Keep:     keep,
+			Effort:   vips.Ptr(8),    // Encoding effort (0-9, higher=slower but better)
+			Keep:     vips.Ptr(keep),
 			// Note: Chroma subsampling is handled automatically by libvips
 		})
 	case FormatAVIF:
@@ -980,9 +980,9 @@ func (p *VipsProcessor) encodeImage(img *vips.Image, format ImageFormat, quality
 		err = img.HeifsaveTarget(target, &vips.HeifsaveTargetOptions{
 			Q:           quality,
 			Lossless:    quality == 100,
-			Effort:      6,
+			Effort:      vips.Ptr(6),
 			Compression: vips.HeifCompressionAv1,
-			Keep:        keep,
+			Keep:        vips.Ptr(keep),
 		})
 		if err != nil {
 			// Log the fallback so clients can detect AV1 support issues
@@ -990,8 +990,8 @@ func (p *VipsProcessor) encodeImage(img *vips.Image, format ImageFormat, quality
 			buf.Reset()
 			format = FormatWebP // Update format so Content-Type is correct
 			err = img.WebpsaveTarget(target, &vips.WebpsaveTargetOptions{
-				Q:    quality,
-				Keep: keep,
+				Q:    vips.Ptr(quality),
+				Keep: vips.Ptr(keep),
 			})
 		}
 	default:

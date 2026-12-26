@@ -25,11 +25,11 @@ mkdir -p "$DIST"
 
 case "$LIBC" in
   musl)
-    # Alpine 3.24 ships vips 8.18.2 in community. It is the same base as the
+    # Alpine 3.25 ships vips 8.19.0 in community. It is the same base as the
     # Dockerfile, so this binary and the image's are the same build.
-    docker run --rm \
+    docker run --rm -e GOWORK=off \
       -v "$PWD":/src -w /src \
-      "golang:${GO_VERSION}-alpine3.24" \
+      "golang:${GO_VERSION}-alpine3.25" \
       sh -euc "
         apk add --no-cache gcc g++ musl-dev vips-dev pkgconf curl bash tar >/dev/null
         bash scripts/release-binary.sh '${VERSION}' '${COMMIT}' '${DIST}'
@@ -37,14 +37,13 @@ case "$LIBC" in
     ;;
 
   glibc)
-    # Ubuntu 26.04 is the first LTS with libvips 8.18 in apt; 24.04 stops at
-    # 8.15 and does not even compile. The distro's Go may lag behind, so the
+    # Debian sid provides libvips 8.19. The distro Go may lag behind, so the
     # exact toolchain from go.mod is downloaded, and checked against its
     # published SHA-256 before it is used.
     ARCH="$(docker version --format '{{.Server.Arch}}')"
-    docker run --rm \
+    docker run --rm -e GOWORK=off \
       -v "$PWD":/src -w /src \
-      ubuntu:26.04 \
+      debian:sid \
       bash -euc "
         apt-get update -qq >/dev/null
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
@@ -56,6 +55,7 @@ case "$LIBC" in
         tar -C /usr/local -xzf \"\${go_tgz}\"
         cd /src
         export PATH=/usr/local/go/bin:\$PATH
+        go test -race ./internal/processor ./internal/api/handlers
         bash scripts/release-binary.sh '${VERSION}' '${COMMIT}' '${DIST}'
       "
     ;;

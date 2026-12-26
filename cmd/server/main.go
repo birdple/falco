@@ -28,7 +28,7 @@ import (
 	"github.com/birdple/falco/internal/processor"
 	"github.com/birdple/falco/internal/storage"
 	"github.com/birdple/falco/internal/telemetry"
-	"github.com/cshum/vipsgen/vips"
+	"github.com/cshum/vipsgen/v2/vips"
 )
 
 const (

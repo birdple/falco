@@ -40,23 +40,23 @@ docker pull ghcr.io/birdple/falco:${VERSION}
 ## Binaries
 
 falco links **libvips through CGO**, so the binaries are not static: each one
-is built and tested against libvips **8.18.x** on Linux and **8.19.x** on
-macOS. Install the corresponding libvips version on the system running it. Pick by your
+is built and tested against libvips **8.19.x**. Install the corresponding
+libvips version on the system running it. Pick by your
 distribution's libc, not only by architecture.
 
 | File | For |
 |---|---|
-| \`falco_${VERSION}_linux_amd64.tar.gz\` | Linux glibc (Debian, Ubuntu, Fedora…), x86-64 |
+| \`falco_${VERSION}_linux_amd64.tar.gz\` | Linux glibc, built on Debian sid, x86-64 |
 | \`falco_${VERSION}_linux_arm64.tar.gz\` | Linux glibc, ARM64 |
 | \`falco_${VERSION}_linux_amd64_musl.tar.gz\` | Alpine and other musl, x86-64 |
 | \`falco_${VERSION}_linux_arm64_musl.tar.gz\` | Alpine and other musl, ARM64 |
 | \`falco_${VERSION}_darwin_arm64.tar.gz\` | macOS, Apple Silicon |
 
 \`\`\`bash
-# Debian/Ubuntu 26.04+ (the runtime; the headers are libvips-dev)
+# Debian sid (the runtime; the headers are libvips-dev)
 sudo apt install libvips42t64
 
-# Alpine
+# Alpine 3.25
 apk add vips
 
 # macOS

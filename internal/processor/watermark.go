@@ -3,7 +3,7 @@ package processor
 import (
 	"fmt"
 
-	"github.com/cshum/vipsgen/vips"
+	"github.com/cshum/vipsgen/v2/vips"
 )
 
 // Watermark defaults. Both exist because a request that asks for a watermark
@@ -80,7 +80,7 @@ func (p *VipsProcessor) applyWatermark(img *vips.Image, params *ProcessingParams
 		// sRGB rather than the compositing default: the base image is already
 		// in sRGB at this point, and letting vips pick a working space here has
 		// it convert both images back and forth for no visible gain.
-		CompositingSpace: vips.InterpretationSrgb,
+		CompositingSpace: vips.Ptr(vips.InterpretationSrgb),
 	}); err != nil {
 		return fmt.Errorf("watermark composite failed: %w", err)
 	}

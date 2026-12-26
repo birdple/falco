@@ -19,9 +19,9 @@ GOLANGCI_VERSION="${GOLANGCI_VERSION:-2.15.0}"
 GO_VERSION="$(awk '/^go /{print $2; exit}' go.mod)"
 ARCH="$(docker version --format '{{.Server.Arch}}')"
 
-docker run --rm \
+docker run --rm -e GOWORK=off \
   -v "$PWD":/src -w /src \
-  ubuntu:26.04 \
+  debian:sid \
   bash -euc "
     apt-get update -qq >/dev/null
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \

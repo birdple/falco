@@ -17,10 +17,7 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# falco links libvips through CGO via github.com/cshum/vipsgen/vips, which needs
-# libvips 8.18.x. Ubuntu 24.04 (the runner's ubuntu-latest) ships 8.15 and
-# Debian trixie 8.16: neither builds. So EVERY job that touches Go runs inside
-# ubuntu:26.04, the first LTS with 8.18 in apt.
+# Go jobs use Debian sid for libvips 8.19.
 #
 # Third-party actions are pinned by commit SHA (the tag is in the comment):
 # a moved tag cannot change what runs here. Dependabot proposes the bumps.
@@ -35,7 +32,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    container: ubuntu:26.04
+    container: debian:sid
     timeout-minutes: 30
     steps:
       # Before checkout on purpose: the base image has neither git nor a
@@ -71,7 +68,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
-    container: ubuntu:26.04
+    container: debian:sid
     timeout-minutes: 30
     steps:
       - name: System dependencies
