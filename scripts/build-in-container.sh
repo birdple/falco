@@ -20,7 +20,11 @@ VERSION="${2:-0.0.0-dev}"
 COMMIT="${3:-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}"
 DIST="${4:-dist}"
 
-GO_VERSION="$(awk '/^go /{print $2; exit}' go.mod)"
+GO_VERSION="$(awk '/^toolchain go/{sub(/^go/, "", $2); print $2; exit}' go.mod)"
+if [ -z "$GO_VERSION" ]; then
+  echo "go.mod must declare a toolchain version" >&2
+  exit 1
+fi
 mkdir -p "$DIST"
 
 case "$LIBC" in

@@ -16,7 +16,11 @@
 set -euo pipefail
 
 GOLANGCI_VERSION="${GOLANGCI_VERSION:-2.15.0}"
-GO_VERSION="$(awk '/^go /{print $2; exit}' go.mod)"
+GO_VERSION="$(awk '/^toolchain go/{sub(/^go/, "", $2); print $2; exit}' go.mod)"
+if [ -z "$GO_VERSION" ]; then
+  echo "go.mod must declare a toolchain version" >&2
+  exit 1
+fi
 ARCH="$(docker version --format '{{.Server.Arch}}')"
 
 docker run --rm -e GOWORK=off \
