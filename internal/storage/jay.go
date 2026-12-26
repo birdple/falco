@@ -32,6 +32,7 @@ type JayConfig struct {
 type jayClientIface interface {
 	PutObject(ctx context.Context, bucket, key string, data io.Reader, size int64, opts *jayclient.PutOptions) (*jayclient.PutResult, error)
 	GetObject(ctx context.Context, bucket, key string) (*jayclient.GetResult, error)
+	GetObjectRange(ctx context.Context, bucket, key string, offset, length int64) (*jayclient.GetResult, error)
 	HeadObject(ctx context.Context, bucket, key string) (*jayclient.ObjectInfo, error)
 	DeleteObject(ctx context.Context, bucket, key string) error
 	ListObjects(ctx context.Context, bucket string, opts *jayclient.ListOptions) (*jayclient.ListResult, error)
@@ -132,9 +133,25 @@ func isJayNotFound(err error) bool {
 		return false
 	}
 	if je, ok := errors.AsType[*jayclient.Error](err); ok {
-		return je.Code == "NoSuchKey" || je.Code == "NoSuchBucket" || je.Code == "NotFound"
+		return je.Code == "NoSuchKey" || je.Code == "NotFound"
 	}
 	return false
+}
+
+// jayError preserves the underlying error while classifying availability failures.
+func jayError(err error) error {
+	if errors.Is(err, jayclient.ErrServerBusy) {
+		return fmt.Errorf("%w: %w", ErrStorageUnavailable, err)
+	}
+	if je, ok := errors.AsType[*jayclient.Error](err); ok {
+		switch je.Code {
+		case "RateLimitExceeded":
+			return fmt.Errorf("%w: %w: %w", ErrStorageUnavailable, ErrRateLimited, err)
+		case "ServerBusy", "NoSuchBucket", "ObjectUnavailable":
+			return fmt.Errorf("%w: %w", ErrStorageUnavailable, err)
+		}
+	}
+	return err
 }
 
 // Store uploads an object.
@@ -149,16 +166,15 @@ func (s *JayStorage) Store(ctx context.Context, key string, data io.Reader, meta
 	opts := &jayclient.PutOptions{
 		ContentType: metadata.ContentType,
 		Metadata:    metaToMap(metadata),
-		// falco never reads jay's MD5 ETag (serveImage derives its own from
-		// ID+Size+CreatedAt) nor uses jay's S3 API for these objects, so
-		// computing it is extra CPU on top of the SHA-256 jay computes anyway.
+		// The native SHA-256 already identifies the bytes for delivery.
 		SkipETag: true,
 	}
 	res, err := s.client.PutObject(ctx, s.bucket, key, data, metadata.Size, opts)
 	if err != nil {
-		return fmt.Errorf("jay: put %s: %w", key, err)
+		return fmt.Errorf("jay: put %s: %w", key, jayError(err))
 	}
 	metadata.ETag = res.ETag
+	metadata.ChecksumSHA256 = res.ChecksumSHA256
 	return nil
 }
 
@@ -169,14 +185,37 @@ func (s *JayStorage) Retrieve(ctx context.Context, key string) (io.ReadCloser, *
 		if isJayNotFound(err) {
 			return nil, nil, ErrImageNotFound
 		}
-		return nil, nil, fmt.Errorf("jay: get %s: %w", key, err)
+		return nil, nil, fmt.Errorf("jay: get %s: %w", key, jayError(err))
 	}
-	meta := mapToMeta(res.Metadata, res.Size, res.ETag)
+	return res.Body, jayObjectMetadata(key, &res.ObjectInfo), nil
+}
+
+// RetrieveRange streams a range while returning metadata for the whole object.
+func (s *JayStorage) RetrieveRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, *ImageMetadata, error) {
+	res, err := s.client.GetObjectRange(ctx, s.bucket, key, offset, length)
+	if err != nil {
+		if isJayNotFound(err) {
+			return nil, nil, ErrImageNotFound
+		}
+		if jayclient.IsUnknownOp(err) {
+			return nil, nil, fmt.Errorf("%w: %w", ErrUnsupportedOperation, err)
+		}
+		return nil, nil, fmt.Errorf("jay: range %s: %w", key, jayError(err))
+	}
+	return res.Body, jayObjectMetadata(key, &res.ObjectInfo), nil
+}
+
+func jayObjectMetadata(key string, info *jayclient.ObjectInfo) *ImageMetadata {
+	meta := mapToMeta(info.Metadata, info.Size, info.ETag)
 	meta.StorageKey = key
+	meta.ChecksumSHA256 = info.ChecksumSHA256
 	if meta.ContentType == "" {
-		meta.ContentType = res.ContentType
+		meta.ContentType = info.ContentType
 	}
-	return res.Body, meta, nil
+	if meta.CreatedAt.IsZero() {
+		meta.CreatedAt = parseJayTime(info.LastModified, key)
+	}
+	return meta
 }
 
 // Stat returns an object's metadata via HeadObject, without opening its body.
@@ -186,14 +225,9 @@ func (s *JayStorage) Stat(ctx context.Context, key string) (*ImageMetadata, erro
 		if isJayNotFound(err) {
 			return nil, ErrImageNotFound
 		}
-		return nil, fmt.Errorf("jay: head %s: %w", key, err)
+		return nil, fmt.Errorf("jay: head %s: %w", key, jayError(err))
 	}
-	meta := mapToMeta(info.Metadata, info.Size, info.ETag)
-	meta.StorageKey = key
-	if meta.ContentType == "" {
-		meta.ContentType = info.ContentType
-	}
-	return meta, nil
+	return jayObjectMetadata(key, info), nil
 }
 
 // Close releases the client's connection pool. The client makes it idempotent,
@@ -218,7 +252,7 @@ func (s *JayStorage) Exists(ctx context.Context, key string) (bool, error) {
 	if isJayNotFound(err) {
 		return false, nil
 	}
-	return false, fmt.Errorf("jay: head %s: %w", key, err)
+	return false, fmt.Errorf("jay: head %s: %w", key, jayError(err))
 }
 
 // Delete removes an object.
@@ -227,7 +261,7 @@ func (s *JayStorage) Delete(ctx context.Context, key string) error {
 		if isJayNotFound(err) {
 			return ErrImageNotFound
 		}
-		return fmt.Errorf("jay: delete %s: %w", key, err)
+		return fmt.Errorf("jay: delete %s: %w", key, jayError(err))
 	}
 	return nil
 }
@@ -246,6 +280,9 @@ func (s *JayStorage) List(ctx context.Context, prefix string) ([]ListResult, err
 		page, err := s.ListPage(ctx, ListOptions{Prefix: prefix, Cursor: cursor})
 		if err != nil {
 			return nil, err
+		}
+		if len(page.Objects) > MaxFullListingObjects-len(out) {
+			return nil, fmt.Errorf("%w: jay: too many objects under %q", ErrListingTooLarge, prefix)
 		}
 		out = append(out, page.Objects...)
 		if !page.IsTruncated {
@@ -276,7 +313,7 @@ func (s *JayStorage) ListPage(ctx context.Context, opts ListOptions) (*ListPage,
 		MaxKeys:    NormalizeMaxKeys(opts.MaxKeys),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("jay: list %s: %w", opts.Prefix, err)
+		return nil, fmt.Errorf("jay: list %s: %w", opts.Prefix, jayError(err))
 	}
 
 	out := &ListPage{
@@ -318,7 +355,7 @@ func parseJayTime(v, key string) time.Time {
 func (s *JayStorage) Health(ctx context.Context) error {
 	_, err := s.client.HeadBucket(ctx, s.bucket)
 	if err != nil {
-		return fmt.Errorf("jay: unhealthy: %w", err)
+		return fmt.Errorf("jay: unhealthy: %w", jayError(err))
 	}
 	return nil
 }
@@ -327,7 +364,7 @@ func (s *JayStorage) Health(ctx context.Context) error {
 // Authenticates with the same token used for the native protocol.
 func (s *JayStorage) GetStats(ctx context.Context) (*StorageStats, error) {
 	if s.adminAddr == "" {
-		return &StorageStats{}, nil
+		return nil, fmt.Errorf("%w: jay: stats admin address is not configured", ErrUnsupportedOperation)
 	}
 	reqURL := strings.TrimRight(s.adminAddr, "/") + "/_stats/" + url.PathEscape(s.bucket)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)

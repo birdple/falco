@@ -52,7 +52,7 @@ func IsValidWatermarkPosition(position string) bool {
 //
 // The bytes are already in params: the processor does no I/O, so fetching the
 // overlay from storage or from the network is the handler's job.
-func applyWatermark(img *vips.Image, params *ProcessingParams) error {
+func (p *VipsProcessor) applyWatermark(img *vips.Image, params *ProcessingParams) error {
 	if len(params.WatermarkImage) == 0 {
 		return nil
 	}
@@ -62,6 +62,9 @@ func applyWatermark(img *vips.Image, params *ProcessingParams) error {
 		return fmt.Errorf("watermark decode failed: %w", err)
 	}
 	defer overlay.Close()
+	if err := p.validateInputImage(overlay, "watermark"); err != nil {
+		return fmt.Errorf("watermark: %w", err)
+	}
 
 	if err := resizeWatermark(overlay, img.Width(), params.WatermarkScale); err != nil {
 		return err

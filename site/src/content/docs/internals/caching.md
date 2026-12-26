@@ -9,9 +9,8 @@ its place.
 ## The in-memory LRU
 
 A sharded LRU in the process, capped by `CACHE_SIZE_MB` (256 by default) and
-holding entries for `CACHE_TTL_HOURS` (24). `CACHE_CLEANUP_INTERVAL` decides how
-often expired entries are swept — a different knob from the TTL, and confusing
-the two has already made the TTL a no-op once.
+holding entries for `CACHE_TTL_HOURS`. The separate `CACHE_CLEANUP_INTERVAL`
+controls how often expired entries are swept.
 
 `CACHE_SIZE_MB=0` disables it entirely, which is a reasonable setting behind a
 CDN that already absorbs the repeat traffic. A single rendering larger than the
@@ -47,11 +46,17 @@ correct behaviour, not a misconfiguration.
 
 ## Cache keys
 
-The key is computed from the request alone — the bucket the request resolves to,
-the storage key, every parameter that changes the bytes, the format. That is
-what allows the cache to be consulted *before* any storage I/O, and it is why the
-delivery handler can decide which of its two branches to take without opening a
-connection.
+Every stored request checks the current metadata before serving a render.
+Jay returns a SHA-256 checksum. Other backends may provide a strong ETag.
+Without a reliable version Falco bypasses render reuse for that request.
+Stored overlays get their own metadata lookup. Remote overlay bytes are
+refetched after ten minutes. Their digest participates in the render key.
+
+A hit avoids the body transfer and encoding. A miss shares work within the
+process for the same recipe, input version and watermark version. A changed
+version between metadata and body reads causes one retry. A second race
+returns HTTP 503. Changing the encoder defaults or recipe version separates
+cache entries during a rolling deployment.
 
 The bucket is part of it on purpose: `avatar` in bucket A and `avatar` in bucket
 B are different objects, and a key without the bucket would serve one tenant's
@@ -59,11 +64,12 @@ variants to another. Floating-point parameters are written at full precision
 (`rotate=45.4` and `rotate=45` are different keys), equivalent `pad_color`
 spellings share one, and the watermark source is part of it by name.
 
-Writing to a key drops every cached variant of it: an upload that overwrites an
-existing key, an `update` and a `delete` all invalidate, so the next request
-renders the new bytes. A render that raced such an invalidation is not cached.
-`DELETE /api/v1/cache?key=…` does the same by hand, in the bucket `?b=` names or
-the default one.
+Local mutations reclaim old LRU entries. Redis retains obsolete versions
+until expiration or explicit purge. Even if an older render finishes late,
+the next read of the new generation selects a different key.
+`DELETE /api/v1/cache?key=…` purges variants from the selected backend.
+An incomplete Redis purge returns HTTP 503, `success: false` and the count
+of confirmed removals.
 
 It also means that a client that varies a parameter per request — a cache-busting
 timestamp, a slightly different width each time — gets a miss every time and
@@ -73,10 +79,16 @@ usually exactly that, and the fix is on the client.
 ## Downstream
 
 `Cache-Control` carries `max-age` and `s-maxage`, and deliberately **not**
-`immutable`. An id is usually the hash of its content, but not always: a custom
+`immutable`. Stored image responses are capped at 300 seconds, and signed
+responses cannot remain fresh beyond their expiry. Existing CDN entries retain
+their previous TTL unless purged. An id is usually the hash of its content, but not always: a custom
 id can be uploaded over, and `POST /api/v1/update` replaces the object behind a
 key. `immutable` would stop browsers revalidating even on reload.
 
 `update` drops the cached transformations of what it replaces, and cannot do
 anything about the copies a CDN already holds — those live out their `s-maxage`. On a CDN-fronted deployment,
 uploading under a new id and changing the reference is the predictable move.
+
+Replicas can use independent caches when they share a consistent origin.
+An origin check cannot invalidate a response already held by a browser or CDN.
+For immediate external removal, purge the CDN or use a new URL.

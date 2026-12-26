@@ -52,10 +52,23 @@ func (l *loader) Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid environment: %w", err)
 	}
 
+	// Missing security switches must not silently become false.
+	for _, key := range []string{"security.api_key_required", "security.hmac_required"} {
+		if !v.IsSet(key) {
+			return nil, fmt.Errorf("invalid configuration: %s must be explicitly set", key)
+		}
+	}
+
 	// Unmarshal into config struct
 	var config Config
 	if err := v.Unmarshal(&config); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+
+	if config.Security.HMACRequired {
+		if _, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("HMAC_REQUIRE_EXPIRY"))); err != nil {
+			return nil, errors.New("invalid configuration: HMAC_REQUIRE_EXPIRY must be set to true or false")
+		}
 	}
 
 	// Validate configuration
@@ -160,41 +173,46 @@ func (l *loader) loadBucketAliasesFromEnv(v *viper.Viper) {
 // getEnvMappings returns environment variable to config key mappings
 func (l *loader) getEnvMappings() map[string]string {
 	return map[string]string{
-		"PORT":                    "server.port",
-		"HOST":                    "server.host",
-		"SERVER_SHUTDOWN_TIMEOUT": "server.shutdown_timeout",
-		"MAX_HEADER_BYTES":        "server.max_header_bytes",
-		"MAX_HEADER_VALUE_COUNT":  "server.max_header_value_count",
-		"STORAGE_DEFAULT":         "storage.default",
-		"CACHE_SIZE_MB":           "cache.size_mb",
-		"CACHE_TTL_HOURS":         "cache.ttl_hours",
-		"CACHE_CLEANUP_INTERVAL":  "cache.cleanup_interval",
-		"CACHE_DEFAULT_MAX_AGE":   "cache.default_max_age",
-		"CACHE_DEFAULT_SMAX_AGE":  "cache.default_smax_age",
-		"ENABLE_REDIS":            "cache.enable_redis",
-		"REDIS_URL":               "cache.redis_url",
-		"MAX_FILE_SIZE_MB":        "processing.max_file_size_mb",
-		"DEFAULT_QUALITY":         "processing.default_quality",
-		"DEFAULT_FORMAT":          "processing.default_format",
-		"CONCURRENT_WORKERS":      "processing.concurrent_workers",
-		"MAX_MEGAPIXELS":          "processing.max_megapixels",
-		"WEBP_EFFORT":             "processing.webp_effort",
-		"API_KEY_REQUIRED":        "security.api_key_required",
-		"API_KEY":                 "security.api_key",
-		"CORS_ORIGINS":            "security.cors.origins",
-		"RATE_LIMIT_RPM":          "security.rate_limit.requests_per_minute",
-		"TRUSTED_PROXIES":         "security.trusted_proxies",
-		"COOKIE_SECURE":           "security.cookie_secure",
-		"HMAC_KEY":                "security.hmac_key",
-		"HMAC_SALT":               "security.hmac_salt",
-		"HMAC_SIGNATURE_SIZE":     "security.hmac_signature_size",
-		"HMAC_REQUIRED":           "security.hmac_required",
-		"PROXY_HMAC_REQUIRED":     "security.proxy_hmac_required",
-		"LOG_LEVEL":               "logging.level",
-		"LOG_FORMAT":              "logging.format",
-		"LOG_OUTPUT":              "logging.output",
-		"ENABLE_PPROF":            "development.enable_pprof",
-		"ENABLE_METRICS":          "development.enable_metrics",
+		"PORT":                        "server.port",
+		"HOST":                        "server.host",
+		"SERVER_SHUTDOWN_TIMEOUT":     "server.shutdown_timeout",
+		"MAX_HEADER_BYTES":            "server.max_header_bytes",
+		"MAX_HEADER_VALUE_COUNT":      "server.max_header_value_count",
+		"STORAGE_DEFAULT":             "storage.default",
+		"CACHE_SIZE_MB":               "cache.size_mb",
+		"CACHE_TTL_HOURS":             "cache.ttl_hours",
+		"CACHE_CLEANUP_INTERVAL":      "cache.cleanup_interval",
+		"CACHE_DEFAULT_MAX_AGE":       "cache.default_max_age",
+		"CACHE_DEFAULT_SMAX_AGE":      "cache.default_smax_age",
+		"ENABLE_REDIS":                "cache.enable_redis",
+		"REDIS_URL":                   "cache.redis_url",
+		"MAX_FILE_SIZE_MB":            "processing.max_file_size_mb",
+		"MAX_SOURCE_SIZE_MB":          "processing.max_source_size_mb",
+		"PROCESSING_MAX_IN_FLIGHT":    "processing.max_in_flight",
+		"PROCESSING_MAX_QUEUED":       "processing.max_queued",
+		"PROCESSING_MEMORY_MB":        "processing.memory_mb",
+		"PROCESSING_QUEUE_TIMEOUT_MS": "processing.queue_timeout_ms",
+		"DEFAULT_QUALITY":             "processing.default_quality",
+		"DEFAULT_FORMAT":              "processing.default_format",
+		"CONCURRENT_WORKERS":          "processing.concurrent_workers",
+		"MAX_MEGAPIXELS":              "processing.max_megapixels",
+		"WEBP_EFFORT":                 "processing.webp_effort",
+		"API_KEY_REQUIRED":            "security.api_key_required",
+		"API_KEY":                     "security.api_key",
+		"CORS_ORIGINS":                "security.cors.origins",
+		"RATE_LIMIT_RPM":              "security.rate_limit.requests_per_minute",
+		"TRUSTED_PROXIES":             "security.trusted_proxies",
+		"COOKIE_SECURE":               "security.cookie_secure",
+		"HMAC_KEY":                    "security.hmac_key",
+		"HMAC_SALT":                   "security.hmac_salt",
+		"HMAC_SIGNATURE_SIZE":         "security.hmac_signature_size",
+		"HMAC_REQUIRED":               "security.hmac_required",
+		"PROXY_HMAC_REQUIRED":         "security.proxy_hmac_required",
+		"LOG_LEVEL":                   "logging.level",
+		"LOG_FORMAT":                  "logging.format",
+		"LOG_OUTPUT":                  "logging.output",
+		"ENABLE_PPROF":                "development.enable_pprof",
+		"ENABLE_METRICS":              "development.enable_metrics",
 	}
 }
 
@@ -565,6 +583,11 @@ func (l *loader) setEnvValue(v *viper.Viper, key, value string) error {
 		"cache.size_mb":                           true,
 		"cache.ttl_hours":                         true,
 		"processing.max_file_size_mb":             true,
+		"processing.max_source_size_mb":           true,
+		"processing.max_in_flight":                true,
+		"processing.max_queued":                   true,
+		"processing.memory_mb":                    true,
+		"processing.queue_timeout_ms":             true,
 		"processing.default_quality":              true,
 		"processing.concurrent_workers":           true,
 		"processing.max_megapixels":               true,

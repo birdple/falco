@@ -57,3 +57,10 @@ func TestRedisCache_KeysLogsPartialResult(t *testing.T) {
 	assert.Empty(t, r.Keys())
 	assert.Contains(t, logs.String(), "PARTIAL")
 }
+
+func TestRedisPurgeReportsUnavailableBackend(t *testing.T) {
+	c, _ := unreachableRedis(t)
+	n, err := c.PurgeMatching(func(string) bool { return true })
+	assert.Error(t, err)
+	assert.Zero(t, n)
+}

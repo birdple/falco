@@ -82,7 +82,7 @@ func TestApplyWatermarkCompositesPixels(t *testing.T) {
 	defer overlay.Close()
 
 	params := &ProcessingParams{WatermarkImage: pngBytes(t, overlay)}
-	if err := applyWatermark(base, params); err != nil {
+	if err := NewVipsProcessor(10, 85, FormatWebP, 4096, 4096).applyWatermark(base, params); err != nil {
 		t.Fatalf("applyWatermark failed: %v", err)
 	}
 
@@ -112,7 +112,7 @@ func TestApplyWatermarkPosition(t *testing.T) {
 		WatermarkImage:    pngBytes(t, overlay),
 		WatermarkPosition: WatermarkTopLeft,
 	}
-	if err := applyWatermark(base, params); err != nil {
+	if err := NewVipsProcessor(10, 85, FormatWebP, 4096, 4096).applyWatermark(base, params); err != nil {
 		t.Fatalf("applyWatermark failed: %v", err)
 	}
 
@@ -136,7 +136,7 @@ func TestApplyWatermarkOpacity(t *testing.T) {
 		WatermarkImage:   pngBytes(t, overlay),
 		WatermarkOpacity: 0.5,
 	}
-	if err := applyWatermark(base, params); err != nil {
+	if err := NewVipsProcessor(10, 85, FormatWebP, 4096, 4096).applyWatermark(base, params); err != nil {
 		t.Fatalf("applyWatermark failed: %v", err)
 	}
 
@@ -152,7 +152,7 @@ func TestApplyWatermarkNoSourceIsNoOp(t *testing.T) {
 	base := newTestImage(t, 100, 100, []float64{120, 120, 120})
 	defer base.Close()
 
-	if err := applyWatermark(base, &ProcessingParams{}); err != nil {
+	if err := NewVipsProcessor(10, 85, FormatWebP, 4096, 4096).applyWatermark(base, &ProcessingParams{}); err != nil {
 		t.Fatalf("applyWatermark without overlay failed: %v", err)
 	}
 	if got := pixel(t, base, 50, 50); got[0] != 120 {

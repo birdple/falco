@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -10,13 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	apimw "github.com/birdple/falco/internal/api/middleware"
 	"github.com/birdple/falco/internal/api/types"
 	"github.com/birdple/falco/internal/cache"
 	"github.com/birdple/falco/internal/config"
 	"github.com/birdple/falco/internal/jsonx"
+	"github.com/birdple/falco/internal/pkg/hashutil"
 	"github.com/birdple/falco/internal/pkg/httputil"
 	"github.com/birdple/falco/internal/pkg/logger"
 	"github.com/birdple/falco/internal/processor"
@@ -51,15 +51,16 @@ type Handler struct {
 	imageProcessor  processor.ImageProcessor
 	startTime       time.Time
 	httpClient      *http.Client
+	admission       *admissionController
 
 	// sf deduplicates concurrent fetch-and-process work that shares a cache
 	// key (proxy and delivery): N requests for the same cold image pay for one
 	// fetch, decode and encode.
-	sf singleflight.Group
+	sf flightGroup
 
 	// proxySourceSF deduplicates concurrent upstream fetches for the same raw
 	// URL across different output widths/formats.
-	proxySourceSF singleflight.Group
+	proxySourceSF flightGroup
 
 	// negativeCache remembers recent upstream fetch failures (dead links,
 	// non-2xx, non-image content-type) so a broken URL isn't re-fetched on
@@ -86,6 +87,7 @@ func NewHandler(
 		imageProcessor:   imageProc,
 		startTime:        startTime,
 		httpClient:       newOutboundClient(),
+		admission:        newAdmissionController(cfg),
 		negativeCache:    cache.NewLRUCache(negativeCacheSize, negativeCacheCleanup),
 		proxySourceCache: newProxySourceCache(cfg),
 	}
@@ -137,6 +139,9 @@ func (h *Handler) SetRegistry(r *storage.Registry) {
 // Callers should NOT log the same error before calling sendError; this is the
 // single place where the API error response is recorded.
 func (h *Handler) sendError(w http.ResponseWriter, statusCode int, code, message string) {
+	if statusCode == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "1")
+	}
 	response := types.ErrorResponse{
 		Success: false,
 		Error: &types.APIError{
@@ -270,9 +275,25 @@ func dropOriginVary(w http.ResponseWriter) {
 	}
 }
 
-// serveImage serves an image with proper headers.
-// Uses http.ServeContent for automatic ETag 304, If-Modified-Since, and Range support.
-func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, reader io.Reader, metadata *storage.ImageMetadata) {
+// Rendered validators describe the actual representation, including encoder fallbacks.
+func (h *Handler) serveBytes(w http.ResponseWriter, r *http.Request, data []byte, meta *storage.ImageMetadata) {
+	out := *meta
+	out.ChecksumSHA256 = hashutil.GenerateSHA256(data)
+	out.Size = int64(len(data))
+	h.serveImage(w, r, bytes.NewReader(data), &out)
+}
+
+func representationTag(m *storage.ImageMetadata) string {
+	if m.ChecksumSHA256 != "" {
+		return `"sha256-` + m.ChecksumSHA256 + `"`
+	}
+	if m.ETag != "" && !strings.HasPrefix(m.ETag, "W/") {
+		return `"` + strings.Trim(m.ETag, `"`) + `"`
+	}
+	return ""
+}
+
+func (h *Handler) imageHeaders(w http.ResponseWriter, r *http.Request, metadata *storage.ImageMetadata) {
 	// Content-Type must be set before ServeContent so it doesn't sniff.
 	w.Header().Set("Content-Type", metadata.ContentType)
 
@@ -295,27 +316,42 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, reader io.R
 		sMaxAge = metadata.SMaxAge
 	}
 
-	// Dynamic override for large images if no explicit TTL was requested
-	if metadata.MaxAge == 0 && metadata.SMaxAge == 0 {
-		if metadata.Size >= 1024*1024 { // >= 1MB
-			if maxAge < 86400 {
-				maxAge = 86400
-			}
-			if sMaxAge < 604800 {
-				sMaxAge = 604800
+	// Stored objects are mutable, so a shared cache must revalidate regularly.
+	// Proxy sources keep their own policy because they are not updated here.
+	if strings.HasPrefix(r.URL.Path, "/api/v1/images/") {
+		const mutableMaxAge = 300
+		maxAge = min(maxAge, mutableMaxAge)
+		sMaxAge = min(sMaxAge, mutableMaxAge)
+	}
+	// A cache must not reuse a signed response past the signature's expiry.
+	// The signature has already been verified by the corresponding handler.
+	signed := (strings.HasPrefix(r.URL.Path, "/api/v1/images/") && h.config.Security.HMACRequired) ||
+		(strings.HasPrefix(r.URL.Path, "/api/v1/proxy/") && h.config.Security.ProxyHMACRequired)
+	if signed {
+		if exp, err := strconv.ParseInt(r.URL.Query().Get("exp"), 10, 64); err == nil && exp > 0 {
+			remaining := exp - time.Now().Unix() - 1
+			if remaining <= 0 {
+				w.Header().Set("Cache-Control", "no-store")
+			} else {
+				maxAge = min(maxAge, int(remaining))
+				sMaxAge = min(sMaxAge, int(remaining))
 			}
 		}
 	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d, s-maxage=%d", maxAge, sMaxAge))
+	}
 
-	// Not "immutable": /api/v1/update replaces an object's bytes under the
-	// same key, and immutable tells browsers never to revalidate within
-	// max-age even on reload.
-	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d, s-maxage=%d", maxAge, sMaxAge))
+	if etag := representationTag(metadata); etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+	if metadata.CreatedAt.Unix() > 0 {
+		w.Header().Set("Last-Modified", metadata.CreatedAt.UTC().Format(http.TimeFormat))
+	}
+}
 
-	// ETag set before ServeContent so it handles If-None-Match automatically.
-	etag := fmt.Sprintf(`"%s-%d-%d"`, metadata.ID, metadata.Size, metadata.CreatedAt.Unix())
-	w.Header().Set("ETag", etag)
-
+func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, reader io.Reader, metadata *storage.ImageMetadata) {
+	h.imageHeaders(w, r, metadata)
 	// If the reader is seekable, use http.ServeContent so clients get
 	// automatic If-None-Match (304), If-Modified-Since (304), and
 	// Range (206) handling. Pass "" as name to skip Content-Type sniffing
@@ -325,20 +361,16 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, reader io.R
 		return
 	}
 
-	// Non-seekable reader (e.g. Jay's io.ReadCloser): stream directly with
-	// io.Copy instead of buffering the whole body into memory. This keeps
-	// memory flat regardless of image size. Range requests are not supported
-	// on this path — clients that rely on ranges must hit a seekable backend
-	// or the LRU cache path, which already delivers a bytes.Reader.
-	if metadata.Size > 0 {
+	// The native range path is handled before opening a full stream.
+	if metadata.Size >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(metadata.Size, 10))
 	}
-	w.Header().Set("Accept-Ranges", "none")
-	w.Header().Set("Last-Modified", metadata.CreatedAt.UTC().Format(http.TimeFormat))
-
+	if w.Header().Get("Accept-Ranges") == "" {
+		w.Header().Set("Accept-Ranges", "none")
+	}
 	// Conditional requests on the streaming path too (no body transfer on 304),
 	// with the same rules ServeContent applies on the seekable one.
-	if notModified(r, etag, metadata.CreatedAt) {
+	if notModified(r, representationTag(metadata), metadata.CreatedAt) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -368,7 +400,7 @@ func notModified(r *http.Request, etag string, modified time.Time) bool {
 		want := strings.TrimPrefix(etag, "W/")
 		for candidate := range strings.SplitSeq(inm, ",") {
 			candidate = strings.TrimSpace(candidate)
-			if candidate == "*" || strings.TrimPrefix(candidate, "W/") == want {
+			if candidate == "*" || (want != "" && strings.TrimPrefix(candidate, "W/") == want) {
 				return true
 			}
 		}
@@ -547,6 +579,14 @@ func (h *Handler) checkOwnership(r *http.Request, backend storage.StorageBackend
 		return err
 	}
 
+	return verifyOwner(r, key, metadata)
+}
+
+func verifyOwner(r *http.Request, key string, metadata *storage.ImageMetadata) error {
+	scope := apimw.GetScope(r.Context())
+	if scope == nil || scope.IsAdmin {
+		return nil
+	}
 	storedOwner := ""
 	if metadata != nil {
 		storedOwner = metadata.OwnerID

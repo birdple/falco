@@ -52,7 +52,7 @@ whose signing key is the empty string.
 ## Four things to get right
 
 **Turn both auth flags on.** Neither `API_KEY_REQUIRED` nor `HMAC_REQUIRED` has a
-default, and absent means false — a Falco deployed without them is open. The two
+default, and startup fails when either is absent. The two
 go together: the startup validation refuses either one without the other,
 because an `<img>` tag cannot carry an API key and because `/sign` behind no key
 would mint signatures for anyone. Use long random keys — startup warns about any

@@ -103,6 +103,6 @@ func TestDeliverRaw_HonoursRequestedTTL(t *testing.T) {
 		return w
 	}
 
-	assert.Equal(t, "public, max-age=31536000, s-maxage=31536000", serve("/api/v1/images/pic").Header().Get("Cache-Control"))
+	assert.Equal(t, "public, max-age=300, s-maxage=300", serve("/api/v1/images/pic").Header().Get("Cache-Control"))
 	assert.Equal(t, "public, max-age=60, s-maxage=120", serve("/api/v1/images/pic?maxage=60&smaxage=120").Header().Get("Cache-Control"))
 }

@@ -44,10 +44,21 @@ func (h *Handler) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	release, busy := h.admit(ctx, h.config.GetMaxFileSizeBytes())
+	if busy != nil {
+		h.sendError(w, busy.status, busy.code, busy.message)
+		return
+	}
+	defer release()
+
 	// Limit request body size to prevent OOM from oversized uploads.
 	maxBytes := int64(h.config.Processing.MaxFileSizeMB) * 1024 * 1024
 	if maxBytes > 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		bodyLimit := maxBytes
+		if strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data") {
+			bodyLimit += 1 << 20
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
 	}
 
 	payload, upErr := h.parseUploadPayload(ctx, r, query, maxBytes)
@@ -120,11 +131,10 @@ func (h *Handler) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := storageBackend.Store(ctx, storageKey, storeReader, &storedMeta); err != nil {
-		h.sendError(w, http.StatusInternalServerError, "STORAGE_ERROR", fmt.Sprintf("Failed to store file: %v", err))
+		h.sendStoreFailure(w, err)
 		return
 	}
-	// A custom ?id= can overwrite an existing object under the same key, and
-	// the cache key does not change with the bytes.
+	// Reclaim capacity occupied by older generations.
 	h.invalidateCache(h.backendNamespace(storageName, bucket), storageKey)
 
 	writeUploadResponse(w, imageID, bucket, directory, filename, &storedMeta)
@@ -135,11 +145,12 @@ func writeUploadResponse(w http.ResponseWriter, imageID, bucket, directory, file
 	writeJSON(w, http.StatusCreated, types.UploadResponse{
 		Success: true,
 		Data: types.UploadData{
-			ID:           imageID,
-			URL:          utils.BuildImageURL(imageID, bucket, directory),
-			OriginalName: filename,
-			Format:       meta.Format,
-			Size:         meta.Size,
+			ChecksumSHA256: meta.ChecksumSHA256,
+			ID:             imageID,
+			URL:            utils.BuildImageURL(imageID, bucket, directory),
+			OriginalName:   filename,
+			Format:         meta.Format,
+			Size:           meta.Size,
 			Dimensions: types.Dimensions{
 				Width:  meta.Width,
 				Height: meta.Height,
@@ -164,7 +175,7 @@ func foreignObject(r *http.Request, backend storage.StorageBackend, key string) 
 	case err != nil:
 		return nil, err
 	case existing == nil:
-		return nil, nil
+		return nil, storage.ErrStorageUnavailable
 	}
 	if existing.OwnerID != "" && existing.OwnerID == r.Header.Get("X-Owner-Id") {
 		return nil, nil
@@ -189,7 +200,7 @@ type uploadPayload struct {
 // Content-Type. Falco accepts three shapes and they are genuinely different
 // transports, not variations of one:
 //
-//   - image/*: the raw bytes are the body. Options come from the query string.
+//   - image/*, application/octet-stream or application/pdf: a raw file.
 //   - multipart/form-data: a browser file upload. Options come from form fields.
 //   - application/json: a URL for falco to fetch itself, with options as JSON.
 //
@@ -200,7 +211,7 @@ func (h *Handler) parseUploadPayload(
 	contentType := r.Header.Get("Content-Type")
 
 	switch {
-	case strings.HasPrefix(contentType, "image/"):
+	case strings.HasPrefix(contentType, "image/"), contentType == "application/octet-stream", contentType == "application/pdf":
 		return readRawBody(r, query, contentType)
 	case strings.Contains(contentType, "multipart/form-data"):
 		return readMultipartBody(r, maxBytes)
@@ -222,7 +233,7 @@ func bodyReadFailure(err error, code, message string) *fetchError {
 	return &fetchError{http.StatusBadRequest, code, message}
 }
 
-// readRawBody handles an upload whose body is the image itself.
+// readRawBody handles one file. prepareForStorage detects its actual type.
 func readRawBody(r *http.Request, query url.Values, contentType string) (uploadPayload, *fetchError) {
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -235,6 +246,11 @@ func readRawBody(r *http.Request, query url.Values, contentType string) (uploadP
 		format:   query.Get("format"),
 	}
 
+	if contentType == "application/octet-stream" {
+		payload.filename = "file.bin"
+	} else if contentType == "application/pdf" {
+		payload.filename = "file.pdf"
+	}
 	if raw := query.Get("quality"); raw != "" {
 		quality, err := strconv.Atoi(raw)
 		if err != nil {
@@ -255,15 +271,23 @@ func readMultipartBody(r *http.Request, maxBytes int64) (uploadPayload, *fetchEr
 		return uploadPayload{}, bodyReadFailure(err, "INVALID_REQUEST", "Failed to parse multipart form")
 	}
 
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
+	}
+
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		return uploadPayload{}, &fetchError{http.StatusBadRequest, "MISSING_FILE", "No file uploaded"}
 	}
 	defer func() { _ = file.Close() }()
 
-	data, err := io.ReadAll(file)
+	data, err := io.ReadAll(io.LimitReader(file, maxFormBytes+1))
 	if err != nil {
 		return uploadPayload{}, bodyReadFailure(err, "READ_ERROR", "Failed to read image data")
+	}
+
+	if int64(len(data)) > maxFormBytes {
+		return uploadPayload{}, &fetchError{http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", "Image exceeds the maximum upload size"}
 	}
 
 	payload := uploadPayload{
@@ -389,7 +413,7 @@ func (h *Handler) prepareForStorage(
 		return bytes.NewReader(imageData), meta, nil
 	}
 
-	processed, err := h.imageProcessor.Process(ctx, bytes.NewReader(imageData), &processor.ProcessingParams{
+	processed, err := h.imageProcessor.Process(ctx, bytes.NewBuffer(imageData), &processor.ProcessingParams{
 		Quality: target.quality,
 		Format:  target.format,
 	}, "")
@@ -412,4 +436,17 @@ func (h *Handler) prepareForStorage(
 		OwnerID:      target.ownerID,
 	}
 	return processed.Data, meta, nil
+}
+
+// sendStoreFailure reports backend outages without exposing backend details.
+func (h *Handler) sendStoreFailure(w http.ResponseWriter, err error) {
+	if storage.IsIndeterminate(err) {
+		h.sendError(w, http.StatusBadGateway, "STORAGE_INDETERMINATE", "Write confirmation lost. Check the object before retrying.")
+		return
+	}
+	if storage.IsUnavailable(err) {
+		h.sendError(w, http.StatusServiceUnavailable, "STORAGE_UNAVAILABLE", "Storage is temporarily unavailable")
+		return
+	}
+	h.sendError(w, http.StatusInternalServerError, "STORAGE_ERROR", "Failed to store image")
 }

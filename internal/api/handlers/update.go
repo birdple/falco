@@ -39,8 +39,14 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce per-image ownership BEFORE any mutation. Admin scope bypasses.
-	if ownErr := h.checkOwnership(r, storageBackend, req.Key); ownErr != nil {
+	metadata, statErr := storageBackend.Stat(ctx, req.Key)
+	if statErr == nil && metadata == nil {
+		statErr = errors.New("storage returned nil metadata")
+	}
+	if statErr == nil {
+		statErr = verifyOwner(r, req.Key, metadata)
+	}
+	if ownErr := statErr; ownErr != nil {
 		switch denied, isDenial := errors.AsType[*ownershipError](ownErr); {
 		case isDenial:
 			h.sendError(w, http.StatusForbidden, "FORBIDDEN", denied.Error())
@@ -53,6 +59,13 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+
+	release, busy := h.admit(ctx, h.config.GetMaxFileSizeBytes())
+	if busy != nil {
+		h.sendError(w, busy.status, busy.code, busy.message)
+		return
+	}
+	defer release()
 
 	// Downloaded only once the caller is known to be allowed to replace the
 	// object: an unauthorised update must not cost an outbound fetch.
@@ -68,14 +81,10 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	urlSize := int64(len(imageData))
 
-	var existingSize int64
-	var existingOwnerID string
-	if metadata, err := storageBackend.Stat(ctx, req.Key); err == nil && metadata != nil {
-		existingSize = metadata.Size
-		existingOwnerID = metadata.OwnerID
-	}
+	existingSize := metadata.Size
+	existingOwnerID := metadata.OwnerID
 
-	imageReader := bytes.NewReader(imageData)
+	imageReader := bytes.NewBuffer(imageData)
 	params := &processor.ProcessingParams{
 		Quality: req.Quality,
 		Format:  req.Format,
@@ -91,7 +100,7 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	imageID := hashutil.GenerateImageIDFromData(imageData)
 
-	err = storageBackend.Store(ctx, req.Key, processedImage.Data, &storage.ImageMetadata{
+	stored := &storage.ImageMetadata{
 		ID:           imageID,
 		OriginalName: utils.ExtractFilenameFromURL(req.URL),
 		Format:       processedImage.Metadata.Format,
@@ -101,16 +110,14 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		ContentType:  processedImage.Metadata.ContentType,
 		CreatedAt:    processedImage.Metadata.CreatedAt,
 		OwnerID:      existingOwnerID,
-	})
+	}
+	err = storageBackend.Store(ctx, req.Key, processedImage.Data, stored)
 	if err != nil {
 		logger.Error().Err(err).Msg("Failed to store image")
-		h.sendError(w, http.StatusInternalServerError, "STORAGE_ERROR", "Failed to store image")
+		h.sendStoreFailure(w, err)
 		return
 	}
 
-	// The bytes changed but the cache key did not (it derives from key+params):
-	// without invalidating, the previous version keeps being served until its
-	// TTL expires.
 	h.invalidateCache(h.backendNamespace(req.Storage, req.Bucket), req.Key)
 
 	newSize := processedImage.Metadata.Size
@@ -124,14 +131,15 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		Success: true,
 		Updated: []types.UpdateResult{
 			{
-				Key:          req.Key,
-				URLSize:      urlSize,
-				BucketSize:   existingSize,
-				NewSize:      newSize,
-				SavedBytes:   savedBytes,
-				SavedPercent: savedPercent,
-				Format:       processedImage.Metadata.Format,
-				Quality:      req.Quality,
+				Key:            req.Key,
+				ChecksumSHA256: stored.ChecksumSHA256,
+				URLSize:        urlSize,
+				BucketSize:     existingSize,
+				NewSize:        newSize,
+				SavedBytes:     savedBytes,
+				SavedPercent:   savedPercent,
+				Format:         processedImage.Metadata.Format,
+				Quality:        req.Quality,
 			},
 		},
 	}

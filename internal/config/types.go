@@ -114,6 +114,11 @@ type CacheConfig struct {
 // ProcessingConfig holds image processing configuration
 type ProcessingConfig struct {
 	MaxFileSizeMB     int           `mapstructure:"max_file_size_mb"`
+	MaxSourceSizeMB   int           `mapstructure:"max_source_size_mb"`
+	MaxInFlight       int           `mapstructure:"max_in_flight"`
+	MaxQueued         int           `mapstructure:"max_queued"`
+	MemoryMB          int           `mapstructure:"memory_mb"`
+	QueueTimeoutMS    int           `mapstructure:"queue_timeout_ms"`
 	DefaultQuality    int           `mapstructure:"default_quality"`
 	DefaultFormat     string        `mapstructure:"default_format"`
 	ConcurrentWorkers int           `mapstructure:"concurrent_workers"`

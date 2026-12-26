@@ -15,6 +15,11 @@
 *~
 .DS_Store
 
+go.work
+go.work.sum
+jay.work
+jay.work.sum
+
 # Local configuration and secrets — never in an image
 .env
 .env.*

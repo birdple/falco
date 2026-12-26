@@ -62,6 +62,11 @@ func (d *defaultsProvider) setProcessingDefaults(v *viper.Viper) {
 	// the app set. A different default would reject with 413 images the rest
 	// of the stack accepts.
 	v.SetDefault("processing.max_file_size_mb", 10)
+	v.SetDefault("processing.max_source_size_mb", 64)
+	v.SetDefault("processing.max_in_flight", 8)
+	v.SetDefault("processing.max_queued", 32)
+	v.SetDefault("processing.memory_mb", 512)
+	v.SetDefault("processing.queue_timeout_ms", 1000)
 	v.SetDefault("processing.default_quality", 85)
 	v.SetDefault("processing.default_format", "webp")
 	v.SetDefault("processing.concurrent_workers", 4)

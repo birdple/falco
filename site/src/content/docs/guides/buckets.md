@@ -31,7 +31,7 @@ storage:
     fast:
       type: jay
       addr: jay:4012
-      admin_addr: jay:4011
+      admin_addr: jay:4010  # statistics use the S3 HTTP listener
       bucket: images
       token_id: ""
       token_secret: ""

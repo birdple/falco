@@ -10,13 +10,14 @@ type UploadResponse struct {
 
 // UploadData contains information about uploaded images
 type UploadData struct {
-	ID           string     `json:"id"`
-	URL          string     `json:"url"`
-	OriginalName string     `json:"original_name"`
-	Format       string     `json:"format"`
-	Size         int64      `json:"size"`
-	Dimensions   Dimensions `json:"dimensions"`
-	CreatedAt    time.Time  `json:"created_at"`
+	ChecksumSHA256 string     `json:"checksum_sha256,omitempty"`
+	ID             string     `json:"id"`
+	URL            string     `json:"url"`
+	OriginalName   string     `json:"original_name"`
+	Format         string     `json:"format"`
+	Size           int64      `json:"size"`
+	Dimensions     Dimensions `json:"dimensions"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 // Dimensions represents image dimensions
@@ -33,14 +34,15 @@ type UpdateResponse struct {
 
 // UpdateResult represents the result of updating a single image
 type UpdateResult struct {
-	Key          string  `json:"key"`
-	URLSize      int64   `json:"url_size"`      // Size of image from URL
-	BucketSize   int64   `json:"bucket_size"`   // Size of existing image in bucket
-	NewSize      int64   `json:"new_size"`      // Size of processed image
-	SavedBytes   int64   `json:"saved_bytes"`   // Bytes saved vs existing bucket image
-	SavedPercent float64 `json:"saved_percent"` // Percentage saved vs existing bucket image
-	Format       string  `json:"format"`
-	Quality      int     `json:"quality"`
+	ChecksumSHA256 string  `json:"checksum_sha256,omitempty"`
+	Key            string  `json:"key"`
+	URLSize        int64   `json:"url_size"`      // Size of image from URL
+	BucketSize     int64   `json:"bucket_size"`   // Size of existing image in bucket
+	NewSize        int64   `json:"new_size"`      // Size of processed image
+	SavedBytes     int64   `json:"saved_bytes"`   // Bytes saved vs existing bucket image
+	SavedPercent   float64 `json:"saved_percent"` // Percentage saved vs existing bucket image
+	Format         string  `json:"format"`
+	Quality        int     `json:"quality"`
 }
 
 // ListResponse represents the response for listing files
@@ -85,10 +87,11 @@ type DirectoryInfo struct {
 type DeleteResponse struct {
 	Success bool     `json:"success"` // False when any requested key could not be deleted
 	Deleted []string `json:"deleted,omitempty"`
-	// Keys the caller asked to delete that are still there. A key that was
-	// already gone is NOT a failure — the caller got what it asked for.
-	Failed    []string  `json:"failed,omitempty"`
-	Count     int       `json:"count"`
-	Truncated bool      `json:"truncated,omitzero"` // True when more items remain under the prefix (caller should repeat)
-	Error     *APIError `json:"error,omitempty"`
+	// Failed includes unconfirmed mutations. Reconcile the indeterminate
+	// subset before issuing another delete against a potentially reused key.
+	Indeterminate []string  `json:"indeterminate,omitempty"`
+	Failed        []string  `json:"failed,omitempty"`
+	Count         int       `json:"count"`
+	Truncated     bool      `json:"truncated,omitzero"` // True when more items remain under the prefix (caller should repeat)
+	Error         *APIError `json:"error,omitempty"`
 }

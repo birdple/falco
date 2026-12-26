@@ -71,8 +71,8 @@ paths:
         possible, and concurrent misses share one fetch, decode and encode.
 
         Responses honour `If-None-Match` (lists, `W/` and `*`) and
-        `If-Modified-Since` with `304`. Range requests are served on
-        transformed responses; a raw stream answers `Accept-Ranges: none`.
+        `If-Modified-Since` with `304`. Ranges are served on transformed
+        responses and on Jay originals with native range support.
       security:
         - UrlSignature: []
       parameters:
@@ -121,7 +121,15 @@ paths:
         '200':
           $ref: '#/components/responses/Image'
         '206':
-          description: Partial content, for a Range request on a transformed response.
+          description: Partial content from a render or a Jay original.
+          headers:
+            Content-Range:
+              schema: { type: string }
+        '416':
+          description: Unsatisfiable byte range.
+          headers:
+            Content-Range:
+              schema: { type: string }
         '304':
           description: Not modified (`If-None-Match` or `If-Modified-Since` matched).
         '400':
@@ -171,6 +179,7 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '422':
           description: |
+            `SOURCE_TOO_LARGE` (stored input over `MAX_SOURCE_SIZE_MB`),
             `IMAGE_TOO_LARGE` (input or output over `MAX_MEGAPIXELS`),
             `PROCESSING_FAILED`, `WATERMARK_NOT_AN_IMAGE` or
             `WATERMARK_TOO_LARGE` (overlay over 2 MB).
@@ -334,7 +343,7 @@ paths:
       summary: Upload an image or a file
       description: |
         Stores an upload sent as multipart (`file` field), as a raw `image/*`
-        body, or as JSON naming a URL for falco to fetch.
+        body, as raw binary or PDF, or as JSON naming a URL for falco to fetch.
 
         An image is re-encoded to `format` or `DEFAULT_FORMAT` (webp),
         auto-oriented and stripped of EXIF/XMP/IPTC (GPS included); the
@@ -393,6 +402,10 @@ paths:
             schema:
               type: string
               format: binary
+          application/octet-stream:
+            schema: { type: string, format: binary }
+          application/pdf:
+            schema: { type: string, format: binary }
           application/json:
             schema:
               type: object
@@ -473,8 +486,13 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '502':
+          description: STORAGE_INDETERMINATE. Check the stored object before retrying.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '503':
-          description: '`STORAGE_UNAVAILABLE`: the bucket''s circuit breaker is open.'
+          description: Storage unavailable or processing queue full. Retry later.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -580,8 +598,13 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '502':
+          description: STORAGE_INDETERMINATE. Check the stored object before retrying.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '503':
-          description: '`STORAGE_UNAVAILABLE`: the bucket''s circuit breaker is open.'
+          description: Storage unavailable or processing queue full. Retry later.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -975,6 +998,8 @@ paths:
         - $ref: '#/components/parameters/Bucket'
         - $ref: '#/components/parameters/Storage'
       responses:
+        '503':
+          description: Purge incomplete. The response includes success=false and the confirmed removal count.
         '200':
           description: Purged.
           content:
@@ -1490,6 +1515,9 @@ components:
     ImageData:
       type: object
       properties:
+        checksum_sha256:
+          type: string
+          description: Hex SHA-256 of the stored object when supplied by the backend.
         id:
           type: string
           example: "6d556268ff5afc0f"
@@ -1523,6 +1551,9 @@ components:
     ObjectMeta:
       type: object
       properties:
+        checksum_sha256:
+          type: string
+          description: Hex SHA-256 of the stored object when supplied by the backend.
         success: { type: boolean }
         id: { type: string }
         storage_key: { type: string }
@@ -1553,6 +1584,9 @@ components:
     UpdateResult:
       type: object
       properties:
+        checksum_sha256:
+          type: string
+          description: Hex SHA-256 of the stored object when supplied by the backend.
         key:
           type: string
         url_size:
@@ -1648,7 +1682,11 @@ components:
         failed:
           type: array
           items: { type: string }
-          description: Keys asked for that are still there. A key that was already gone is not a failure.
+          description: Keys for which deletion could not be confirmed.
+        indeterminate:
+          type: array
+          items: { type: string }
+          description: Subset of failed keys whose acknowledgement was lost. Reconcile before retrying.
         count:
           type: integer
           description: Number of keys deleted.

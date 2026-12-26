@@ -149,7 +149,7 @@ func TestHandleDelivery_WithTransformations(t *testing.T) {
 	h := handlers.NewHandler(cfg, mockStorage, mockProcessor, startTime)
 
 	imageData := []byte{0xFF, 0xD8, 0xFF, 0xE0}
-	expectedMetadata := &storage.ImageMetadata{
+	expectedMetadata := &storage.ImageMetadata{ETag: "object-v1",
 		ID:          "test-key",
 		Format:      "jpeg",
 		ContentType: "image/jpeg",
@@ -159,8 +159,9 @@ func TestHandleDelivery_WithTransformations(t *testing.T) {
 	// Setup mocks
 	mockProcessor.On("ValidateFormat", "webp").Return(true)
 	mockProcessor.On("GenerateCacheKey", mock.Anything, mock.Anything).Return("test-cache-key")
-	mockProcessor.On("GetFromCache", "test-cache-key").Return([]byte(nil), false)
+	mockProcessor.On("GetFromCache", mock.Anything).Return([]byte(nil), false)
 
+	mockStorage.On("Stat", mock.Anything, "test-key").Return(expectedMetadata, nil).Maybe()
 	mockStorage.On("Retrieve", mock.Anything, "test-key").
 		Return(io.NopCloser(bytes.NewReader(imageData)), expectedMetadata, nil)
 

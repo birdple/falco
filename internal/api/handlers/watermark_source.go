@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/birdple/falco/internal/api/utils"
+	"github.com/birdple/falco/internal/pkg/hashutil"
 	"github.com/birdple/falco/internal/pkg/httputil"
 	"github.com/birdple/falco/internal/pkg/logger"
 	"github.com/birdple/falco/internal/processor"
@@ -95,6 +96,52 @@ func storeWatermarkInCache(source string, data []byte) {
 	watermarkCache[source] = watermarkEntry{data: data, storedAt: time.Now()}
 }
 
+func overlayKey(id string) string {
+	dir, name := utils.SplitDirectoryAndID(strings.TrimPrefix(id, watermarkStoredPrefix))
+	return utils.BuildStorageKey(dir, name)
+}
+
+// A stored logo participates in the render identity even on cache hits.
+// Remote logos are revalidated by fetching their bytes after the overlay TTL.
+func (h *Handler) watermarkVersion(ctx context.Context, req deliveryRequest) (string, *fetchError) {
+	source := req.params.WatermarkSource
+	if source == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(source, watermarkStoredPrefix) {
+		if data, ok := watermarkFromCache(source); ok {
+			req.params.WatermarkImage = data
+			return hashutil.GenerateSHA256(data), nil
+		}
+		release, fe := h.admit(ctx, maxWatermarkBytes)
+		if fe != nil {
+			return "", fe
+		}
+		defer release()
+		if fe := h.resolveWatermark(ctx, req.storageBackend, req.namespace, req.params, ""); fe != nil {
+			return "", fe
+		}
+		return hashutil.GenerateSHA256(req.params.WatermarkImage), nil
+	}
+	m, err := req.storageBackend.Stat(ctx, overlayKey(source))
+	if storage.IsNotFound(err) {
+		return "", &fetchError{http.StatusNotFound, "WATERMARK_NOT_FOUND", "Watermark image not found"}
+	}
+	if err != nil {
+		return "", retrieveFailure(err)
+	}
+	if m == nil {
+		return "", retrieveFailure(storage.ErrStorageUnavailable)
+	}
+	if !utils.IsImageContentType(m.ContentType) {
+		return "", &fetchError{http.StatusUnprocessableEntity, "WATERMARK_NOT_AN_IMAGE", "Watermark is not an image"}
+	}
+	if m.Size > maxWatermarkBytes {
+		return "", &fetchError{http.StatusUnprocessableEntity, "WATERMARK_TOO_LARGE", "Watermark exceeds the size limit"}
+	}
+	return representationTag(m), nil
+}
+
 // resolveWatermark loads the overlay named by params.WatermarkSource into
 // params.WatermarkImage.
 //
@@ -106,10 +153,10 @@ func storeWatermarkInCache(source string, data []byte) {
 // degrade into an unwatermarked image — the caller asked for one, the response
 // would not have it, and nothing in the response would say so.
 func (h *Handler) resolveWatermark(
-	ctx context.Context, backend storage.StorageBackend, namespace string, params *processor.ProcessingParams,
+	ctx context.Context, backend storage.StorageBackend, namespace string, params *processor.ProcessingParams, version string,
 ) *fetchError {
 	source := params.WatermarkSource
-	if source == "" {
+	if source == "" || params.WatermarkImage != nil {
 		return nil
 	}
 
@@ -118,10 +165,13 @@ func (h *Handler) resolveWatermark(
 	// from bucket A would have been handed to requests for bucket B.
 	cacheKey := source
 	if strings.HasPrefix(source, watermarkStoredPrefix) {
-		cacheKey = cacheObjectKey(namespace, source)
+		cacheKey = cacheObjectKey(namespace, source) + "\x00" + version
+		if version == "" {
+			cacheKey = ""
+		}
 	}
 
-	if data, ok := watermarkFromCache(cacheKey); ok {
+	if data, ok := watermarkFromCache(cacheKey); cacheKey != "" && ok {
 		params.WatermarkImage = data
 		return nil
 	}
@@ -131,7 +181,7 @@ func (h *Handler) resolveWatermark(
 		err  *fetchError
 	)
 	if strings.HasPrefix(source, watermarkStoredPrefix) {
-		data, err = h.watermarkFromStorage(ctx, backend, strings.TrimPrefix(source, watermarkStoredPrefix))
+		data, err = h.watermarkFromStorage(ctx, backend, source, version)
 	} else {
 		data, err = h.watermarkFromURL(ctx, source)
 	}
@@ -139,7 +189,9 @@ func (h *Handler) resolveWatermark(
 		return err
 	}
 
-	storeWatermarkInCache(cacheKey, data)
+	if cacheKey != "" {
+		storeWatermarkInCache(cacheKey, data)
+	}
 	params.WatermarkImage = data
 	return nil
 }
@@ -147,12 +199,14 @@ func (h *Handler) resolveWatermark(
 // watermarkFromStorage reads an overlay that lives in Falco's own storage,
 // through the same backend the image itself came from — so a scoped key cannot
 // reach a bucket it is not allowed to read by asking for a watermark from it.
-func (h *Handler) watermarkFromStorage(ctx context.Context, backend storage.StorageBackend, id string) ([]byte, *fetchError) {
-	directory, imageID := utils.SplitDirectoryAndID(id)
-	key := utils.BuildStorageKey(directory, imageID)
+func (h *Handler) watermarkFromStorage(ctx context.Context, backend storage.StorageBackend, id, version string) ([]byte, *fetchError) {
+	key := overlayKey(id)
 
 	reader, metadata, err := backend.Retrieve(ctx, key)
 	if err != nil {
+		if storage.IsUnavailable(err) {
+			return nil, retrieveFailure(err)
+		}
 		if storage.IsNotFound(err) {
 			return nil, &fetchError{http.StatusNotFound, "WATERMARK_NOT_FOUND", "Watermark image not found"}
 		}
@@ -161,6 +215,9 @@ func (h *Handler) watermarkFromStorage(ctx context.Context, backend storage.Stor
 	}
 	defer func() { _ = reader.Close() }()
 
+	if metadata == nil || representationTag(metadata) != version {
+		return nil, versionChanged
+	}
 	if !utils.IsImageContentType(metadata.ContentType) {
 		return nil, &fetchError{http.StatusUnprocessableEntity, "WATERMARK_NOT_AN_IMAGE", "Watermark is not an image"}
 	}
@@ -172,6 +229,9 @@ func (h *Handler) watermarkFromStorage(ctx context.Context, backend storage.Stor
 	}
 	if len(data) > maxWatermarkBytes {
 		return nil, &fetchError{http.StatusUnprocessableEntity, "WATERMARK_TOO_LARGE", "Watermark exceeds the size limit"}
+	}
+	if metadata.ChecksumSHA256 != "" && hashutil.GenerateSHA256(data) != metadata.ChecksumSHA256 {
+		return nil, versionChanged
 	}
 	return data, nil
 }

@@ -9,6 +9,7 @@ import "errors"
 
 // Common storage errors
 var (
+	ErrRateLimited            = errors.New("storage quota temporarily exhausted")
 	ErrImageNotFound          = errors.New("image not found")
 	ErrStorageUnavailable     = errors.New("storage backend unavailable")
 	ErrUnsupportedStorageType = errors.New("unsupported storage type")
@@ -40,6 +41,15 @@ var (
 	// success.
 	ErrListingTooLarge = errors.New("listing exceeds the safety cap")
 )
+
+// IsIndeterminate distinguishes a lost acknowledgement from a rejected write.
+func IsIndeterminate(err error) bool {
+	outcome, ok := errors.AsType[interface {
+		error
+		Indeterminate() bool
+	}](err)
+	return ok && outcome.Indeterminate()
+}
 
 // IsNotFound returns true if the error indicates that an image was not found
 func IsNotFound(err error) bool {

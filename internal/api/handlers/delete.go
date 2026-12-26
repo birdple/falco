@@ -80,6 +80,11 @@ func (h *Handler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 					fmt.Sprintf("More than %d objects under this prefix; delete a narrower prefix", storage.MaxFullListingObjects))
 				return
 			}
+			if storage.IsUnavailable(err) {
+				fe := retrieveFailure(err)
+				h.sendError(w, fe.status, fe.code, fe.message)
+				return
+			}
 			logger.Error().Err(err).Msg("Failed to list files for deletion")
 			h.sendError(w, http.StatusInternalServerError, "LIST_ERROR", "Failed to list files for deletion")
 			return
@@ -99,10 +104,7 @@ func (h *Handler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	touched = append(touched, req.Keys...)
 
-	// Every key touched is invalidated, in one pass over the cache, whether it
-	// was deleted, already gone, or failed: a stale variant of a missing
-	// object is exactly what must not be served, and a needless invalidation
-	// only costs one re-render.
+	// Reclaim stale local variants in one pass over the cache.
 	h.invalidateCache(h.backendNamespace(req.Storage, req.Bucket), touched...)
 
 	deletedKeys, failedKeys := tally.results()
@@ -110,11 +112,12 @@ func (h *Handler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	// A delete that did not delete everything it was asked to is NOT a success.
 	// The caller has to be able to tell the difference in order to retry.
 	response := types.DeleteResponse{
-		Success:   len(failedKeys) == 0,
-		Deleted:   deletedKeys,
-		Failed:    failedKeys,
-		Count:     len(deletedKeys),
-		Truncated: truncated,
+		Success:       len(failedKeys) == 0,
+		Deleted:       deletedKeys,
+		Failed:        failedKeys,
+		Indeterminate: tally.indeterminate,
+		Count:         len(deletedKeys),
+		Truncated:     truncated,
 	}
 
 	status := http.StatusOK
@@ -129,9 +132,8 @@ func (h *Handler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, response)
 }
 
-// invalidateCache drops every cached variant of keys that no longer exist or
-// whose bytes changed; otherwise the deleted image keeps being served from RAM
-// until its TTL expires.
+// invalidateCache reclaims local capacity. Stat and versioned keys
+// provide freshness independently of this best-effort eviction.
 func (h *Handler) invalidateCache(namespace string, keys ...string) {
 	if h.imageProcessor == nil || len(keys) == 0 {
 		return
@@ -149,9 +151,10 @@ func (h *Handler) invalidateCache(namespace string, keys ...string) {
 // deleteTally accumulates the outcome of every key a delete request touched.
 // The mutex is there because the prefix path fans out across workers.
 type deleteTally struct {
-	mu      sync.Mutex
-	deleted []string
-	failed  []string
+	mu            sync.Mutex
+	deleted       []string
+	failed        []string
+	indeterminate []string
 }
 
 func (t *deleteTally) recordDeleted(key string) {
@@ -224,6 +227,11 @@ func (h *Handler) deleteKey(
 			return
 		}
 		logger.Warn().Err(err).Str("key", key).Msg("Failed to delete file")
+		if storage.IsIndeterminate(err) {
+			tally.mu.Lock()
+			tally.indeterminate = append(tally.indeterminate, key)
+			tally.mu.Unlock()
+		}
 		tally.recordFailed(key)
 		return
 	}

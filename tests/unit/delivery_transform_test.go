@@ -35,6 +35,7 @@ func transformRouter(t *testing.T, captured *processor.ProcessingParams) (*chi.M
 	// A fresh reader per call: the watermark path retrieves a second object,
 	// and handing both calls the same already-drained reader would make the
 	// overlay silently empty.
+	mockStorage.On("Stat", mock.Anything, mock.Anything).Return(&storage.ImageMetadata{Format: "jpeg", ContentType: "image/jpeg", Size: int64(len(imageData))}, nil).Maybe()
 	mockStorage.On("Retrieve", mock.Anything, mock.Anything).
 		Return(func(_ context.Context, _ string) io.ReadCloser {
 			return io.NopCloser(bytes.NewReader(imageData))

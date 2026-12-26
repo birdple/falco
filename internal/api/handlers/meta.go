@@ -12,7 +12,8 @@ import (
 
 // ObjectMeta is the body of GET /api/v1/meta/*.
 type ObjectMeta struct {
-	Success bool `json:"success"`
+	ChecksumSHA256 string `json:"checksum_sha256,omitempty"`
+	Success        bool   `json:"success"`
 
 	ID         string `json:"id"`
 	StorageKey string `json:"storage_key"`
@@ -76,7 +77,8 @@ func (h *Handler) HandleObjectMeta(w http.ResponseWriter, r *http.Request) {
 			h.sendError(w, http.StatusNotFound, "IMAGE_NOT_FOUND", "Image not found")
 			return
 		}
-		h.sendError(w, http.StatusInternalServerError, "RETRIEVAL_ERROR", "Failed to read image metadata")
+		fe := retrieveFailure(err)
+		h.sendError(w, fe.status, fe.code, fe.message)
 		return
 	}
 
@@ -87,21 +89,22 @@ func (h *Handler) HandleObjectMeta(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, ObjectMeta{
-		Success:      true,
-		ID:           imageID,
-		StorageKey:   storageKey,
-		Bucket:       bucket,
-		Format:       meta.Format,
-		ContentType:  meta.ContentType,
-		Size:         meta.Size,
-		Width:        meta.Width,
-		Height:       meta.Height,
-		OriginalName: meta.OriginalName,
-		OwnerID:      visibleOwner(r, meta.OwnerID),
-		ETag:         meta.ETag,
-		CreatedAt:    meta.CreatedAt,
-		MaxAge:       meta.MaxAge,
-		SMaxAge:      meta.SMaxAge,
+		Success:        true,
+		ID:             imageID,
+		StorageKey:     storageKey,
+		Bucket:         bucket,
+		Format:         meta.Format,
+		ContentType:    meta.ContentType,
+		Size:           meta.Size,
+		Width:          meta.Width,
+		Height:         meta.Height,
+		OriginalName:   meta.OriginalName,
+		OwnerID:        visibleOwner(r, meta.OwnerID),
+		ETag:           meta.ETag,
+		ChecksumSHA256: meta.ChecksumSHA256,
+		CreatedAt:      meta.CreatedAt,
+		MaxAge:         meta.MaxAge,
+		SMaxAge:        meta.SMaxAge,
 	})
 }
 

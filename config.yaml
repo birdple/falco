@@ -82,6 +82,11 @@ cache:
 
 processing:
   max_file_size_mb: 10
+  max_source_size_mb: 64
+  max_in_flight: 8
+  max_queued: 32
+  memory_mb: 512
+  queue_timeout_ms: 1000
   default_quality: 85
   default_format: "webp"
   concurrent_workers: 4
@@ -92,6 +97,7 @@ processing:
 
 security:
   api_key_required: false
+  hmac_required: false
   api_key: ""
   cors:
     origins: ["http://localhost:3000", "http://localhost:8080"]

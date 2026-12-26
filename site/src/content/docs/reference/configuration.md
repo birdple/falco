@@ -31,9 +31,9 @@ route that needs them fail loudly.
 | Variable | Absent means |
 |---|---|
 | `STORAGE_DEFAULT` + a bucket | **Startup fails.** There is no implicit filesystem bucket |
-| `API_KEY_REQUIRED` | Treated as false — Falco boots with the API unauthenticated. Set it explicitly |
-| `HMAC_REQUIRED` | Treated as false — delivery and the proxy are open. Set it explicitly |
-| `HMAC_REQUIRE_EXPIRY` | With `HMAC_REQUIRED=true`, **delivery and the proxy answer 500.** The fallback would be accepting signatures that never expire |
+| `API_KEY_REQUIRED` | **Startup fails.** Set it explicitly |
+| `HMAC_REQUIRED` | **Startup fails.** Set it explicitly |
+| `HMAC_REQUIRE_EXPIRY` | With `HMAC_REQUIRED=true`, **startup fails.** The fallback would be accepting signatures that never expire |
 
 `API_KEY_REQUIRED` and `HMAC_REQUIRED` **must agree**. The startup validation
 rejects either one without the other: protecting writes while leaving delivery
@@ -66,7 +66,7 @@ replications), then flushes telemetry on its own 5-second budget. A second
 | `STORAGE_BUCKET_<NAME>_ENDPOINT` | S3-compatible endpoint. Setting it switches to path-style addressing; the scheme decides TLS |
 | `STORAGE_BUCKET_<NAME>_ACCOUNT_ID` | R2 account |
 | `STORAGE_BUCKET_<NAME>_ACCESS_KEY` / `_SECRET_KEY` | Credentials |
-| `STORAGE_BUCKET_<NAME>_ADDR` / `_ADMIN_ADDR` | Jay's native and admin addresses |
+| `STORAGE_BUCKET_<NAME>_ADDR` / `_ADMIN_ADDR` | Jay native TCP (4012) and the optional S3 HTTP listener for statistics (4010) |
 | `STORAGE_BUCKET_<NAME>_TOKEN_ID` / `_TOKEN_SECRET` | Jay credentials |
 | `STORAGE_BUCKET_<NAME>_POOL_SIZE` | Jay connection pool size |
 | `STORAGE_BUCKET_<NAME>_BACKUP_<N>_TARGET` / `_MODE` | Backup target and mode — see [Backups](/falco/guides/backups/) |
@@ -91,7 +91,12 @@ two scopes), and a scoped key equal to `API_KEY`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MAX_FILE_SIZE_MB` | `10` | Upload body cap |
+| `MAX_FILE_SIZE_MB` | `10` | Upload file cap in MiB. Multipart envelopes have a separate 1 MiB allowance |
+| `MAX_SOURCE_SIZE_MB` | `64` | Largest stored input to transform, in MiB. Raw streams are exempt |
+| `PROCESSING_MAX_IN_FLIGHT` | `8` | Concurrent uploads, updates, proxy and stored processing jobs per process |
+| `PROCESSING_MAX_QUEUED` | `32` | Maximum jobs waiting for admission |
+| `PROCESSING_MEMORY_MB` | `512` | Budget for encoded inputs in MiB. Allow another 2 MiB per overlay. Native decode, output and cache memory are separate |
+| `PROCESSING_QUEUE_TIMEOUT_MS` | `1000` | Time to wait before returning HTTP 503 with `Retry-After` |
 | `DEFAULT_QUALITY` | `85` | Encode quality for the lossy encoders when no `q` is given. 1–100 |
 | `DEFAULT_FORMAT` | `webp` | Stored and served format when nothing else decides. One of `jpeg`, `png`, `webp`, `avif`, `heic`; anything else stops the boot |
 | `CONCURRENT_WORKERS` | `4` | Simultaneous transformations. Beyond this, requests queue |
@@ -108,10 +113,10 @@ at startup unless you set it yourself).
 | Variable | Default | Meaning |
 |---|---|---|
 | `CACHE_SIZE_MB` | `256` | In-memory ceiling. `0` disables the in-process cache; negative stops the boot |
-| `CACHE_TTL_HOURS` | `24` | Per-entry lifetime |
+| `CACHE_TTL_HOURS` | `24` | Lifetime of cached renders. Stored renders are keyed by source version |
 | `CACHE_CLEANUP_INTERVAL` | `10m` | How often expired entries are swept. A Go duration; `0` uses the default, negative stops the boot |
-| `CACHE_DEFAULT_MAX_AGE` | `31536000` | `Cache-Control: max-age` |
-| `CACHE_DEFAULT_SMAX_AGE` | `31536000` | `Cache-Control: s-maxage` |
+| `CACHE_DEFAULT_MAX_AGE` | `31536000` | `Cache-Control: max-age`, capped at 300 seconds for stored images |
+| `CACHE_DEFAULT_SMAX_AGE` | `31536000` | `Cache-Control: s-maxage`, capped at 300 seconds for stored images |
 | `ENABLE_REDIS` | `false` | Use Redis as the cache instead of the in-process LRU |
 | `REDIS_URL` | — | e.g. `redis://valkey:6379/0`. Logged with its password redacted |
 

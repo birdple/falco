@@ -141,14 +141,8 @@ type ImageProcessor interface {
 	// obtain the key.
 	GetFromCache(key string) ([]byte, bool)
 
-	// InvalidateCache drops every cached variant of the given objects and
-	// returns how many entries were removed. Object keys are the same ones
-	// passed to GenerateCacheKey.
-	//
-	// One object can be cached under as many variants as there are parameter
-	// combinations, and they all share a prefix derived from its object key.
-	// Without this, a deleted or replaced image keeps being served from RAM
-	// until its TTL expires: a privacy problem, not just a consistency one.
+	// InvalidateCache reclaims obsolete local entries after a mutation.
+	// Versioned shared entries can expire naturally.
 	InvalidateCache(objectKeys ...string) int
 
 	// PurgeCache drops every cached variant and returns how many entries were

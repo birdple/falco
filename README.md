@@ -98,6 +98,20 @@ make test
 go run ./cmd/server
 ```
 
+### Testing Falco with Jay
+
+Place the two repositories side by side. From Falco, run `make test-jay`
+with Go, libvips and Python 3 installed. It compiles both projects using
+`jay.work`, starts a temporary Jay store and two Falco replicas on loopback,
+then verifies checksums, ranges, replacements, deletion and recovery.
+To exercise a shared cache, use `python3 scripts/test-jay-integration.py
+--redis-url redis://127.0.0.1:6379/0` with a dedicated disposable instance.
+
+`make build-with-jay` produces `bin/falco-with-jay` using the same local SDK.
+Standalone module and container builds use the version pinned in `go.mod`.
+Before publishing Falco, tag the updated Jay SDK and update that dependency.
+The old SDK can retry a mutation whose acknowledgement was lost.
+
 Reproduce exactly what a release publishes, including the smoke test:
 
 ```bash

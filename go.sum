@@ -97,6 +97,8 @@ github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/ivangsm/jay v1.1.0 h1:Sq5WPrtFQPuH4vsBqxDb88PmrnD5r6aWFfN5DA7C0Io=
 github.com/ivangsm/jay v1.1.0/go.mod h1:0RTae3Ng57ryPXe0sxkKHH64Hvz7uppaCGqfXC9jTp4=
+github.com/ivangsm/jay v1.2.0 h1:6xtxa+/VuFSBYbuKTIac5KXIL8GpeAiqr7G18dTC7QQ=
+github.com/ivangsm/jay v1.2.0/go.mod h1:0RTae3Ng57ryPXe0sxkKHH64Hvz7uppaCGqfXC9jTp4=
 github.com/jedib0t/go-pretty/v6 v6.9.5 h1:bNWoOiDlYYCDXbrYAput9I+LNFaeniOWkNK16WORz2g=
 github.com/jedib0t/go-pretty/v6 v6.9.5/go.mod h1:rDsMESQ3QyK0VMr1aeq/BErQLPk0tJ+ORkcjMMpnjeg=
 github.com/joho/godotenv v1.5.1 h1:7eLL/+HRGLY0ldzfGMeQkb7vMd0as4CfYvUVzLqw0N0=

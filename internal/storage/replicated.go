@@ -206,10 +206,40 @@ func (rs *ReplicatedStorage) Retrieve(ctx context.Context, key string) (io.ReadC
 				if e == nil {
 					return r, m, nil
 				}
+				if !IsNotFound(e) && IsNotFound(err) {
+					err = e
+				}
 			}
 		}
 	}
 
+	return nil, nil, err
+}
+
+// RetrieveRange follows the same not-found fallback policy as Retrieve.
+func (rs *ReplicatedStorage) RetrieveRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, *ImageMetadata, error) {
+	read := func(backend StorageBackend) (io.ReadCloser, *ImageMetadata, error) {
+		r, ok := backend.(RangeReader)
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: %T cannot read ranges", ErrUnsupportedOperation, backend)
+		}
+		return r.RetrieveRange(ctx, key, offset, length)
+	}
+	reader, metadata, err := read(rs.primary)
+	if !IsNotFound(err) {
+		return reader, metadata, err
+	}
+	for _, target := range rs.backups {
+		if target.Mode == ReplicationReadFallback {
+			r, m, e := read(target.Backend)
+			if e == nil {
+				return r, m, nil
+			}
+			if !IsNotFound(e) && IsNotFound(err) {
+				err = e
+			}
+		}
+	}
 	return nil, nil, err
 }
 
@@ -224,8 +254,12 @@ func (rs *ReplicatedStorage) Stat(ctx context.Context, key string) (*ImageMetada
 
 	for _, target := range rs.backups {
 		if target.Mode == ReplicationReadFallback {
-			if m, e := target.Backend.Stat(ctx, key); e == nil {
+			m, e := target.Backend.Stat(ctx, key)
+			if e == nil {
 				return m, nil
+			}
+			if !IsNotFound(e) && IsNotFound(err) {
+				err = e
 			}
 		}
 	}

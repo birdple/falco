@@ -41,6 +41,7 @@ func TestHandleDelivery_ExtWebp(t *testing.T) {
 	imageData := []byte{0xFF, 0xD8, 0xFF, 0xE0}
 	storageKey := "abc123"
 
+	mockStorage.On("Stat", mock.Anything, storageKey).Return(&storage.ImageMetadata{Format: "jpeg", ContentType: "image/jpeg", Size: int64(len(imageData))}, nil).Maybe()
 	mockStorage.On("Retrieve", mock.Anything, storageKey).
 		Return(io.NopCloser(bytes.NewReader(imageData)), &storage.ImageMetadata{
 			ID:          storageKey,
@@ -80,6 +81,7 @@ func TestHandleDelivery_ExtJpg(t *testing.T) {
 	imageData := []byte{0xFF, 0xD8, 0xFF, 0xE0}
 	storageKey := "abc123"
 
+	mockStorage.On("Stat", mock.Anything, storageKey).Return(&storage.ImageMetadata{Format: "jpeg", ContentType: "image/jpeg", Size: int64(len(imageData))}, nil).Maybe()
 	mockStorage.On("Retrieve", mock.Anything, storageKey).
 		Return(io.NopCloser(bytes.NewReader(imageData)), &storage.ImageMetadata{
 			ID:          storageKey,
@@ -136,6 +138,7 @@ func TestHandleDelivery_NoExt(t *testing.T) {
 	imageData := []byte{0xFF, 0xD8, 0xFF, 0xE0}
 	storageKey := "abc123"
 
+	mockStorage.On("Stat", mock.Anything, storageKey).Return(&storage.ImageMetadata{Format: "jpeg", ContentType: "image/jpeg", Size: int64(len(imageData))}, nil).Maybe()
 	mockStorage.On("Retrieve", mock.Anything, storageKey).
 		Return(io.NopCloser(bytes.NewReader(imageData)), &storage.ImageMetadata{
 			ID:          storageKey,
@@ -183,6 +186,7 @@ func TestHandleDelivery_ExtWithDirectory(t *testing.T) {
 	imageData := []byte{0xFF, 0xD8, 0xFF, 0xE0}
 	storageKey := "photos/abc123"
 
+	mockStorage.On("Stat", mock.Anything, storageKey).Return(&storage.ImageMetadata{Format: "jpeg", ContentType: "image/jpeg", Size: int64(len(imageData))}, nil).Maybe()
 	mockStorage.On("Retrieve", mock.Anything, storageKey).
 		Return(io.NopCloser(bytes.NewReader(imageData)), &storage.ImageMetadata{
 			ID:          storageKey,
@@ -225,6 +229,7 @@ func TestHandleDelivery_DotInDirectoryOnly(t *testing.T) {
 	imageData := []byte{0xFF, 0xD8, 0xFF, 0xE0}
 	storageKey := "v1.2/abc123"
 
+	mockStorage.On("Stat", mock.Anything, storageKey).Return(&storage.ImageMetadata{Format: "jpeg", ContentType: "image/jpeg", Size: int64(len(imageData))}, nil).Maybe()
 	mockStorage.On("Retrieve", mock.Anything, storageKey).
 		Return(io.NopCloser(bytes.NewReader(imageData)), &storage.ImageMetadata{
 			ID:          storageKey,

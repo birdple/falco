@@ -60,6 +60,13 @@ dev: ## Run with hot reload (needs air, see `make setup`)
 test: ## Run all tests with the race detector, as CI does
 	go test -race ./...
 
+.PHONY: build-with-jay test-jay
+build-with-jay: ## Build Falco for this host using the adjacent Jay checkout
+	GOWORK="$(CURDIR)/jay.work" go build -ldflags "$(LDFLAGS)" -o bin/falco-with-jay ./cmd/server
+
+test-jay: ## Build with the adjacent Jay SDK and test two replicas on loopback
+	python3 scripts/test-jay-integration.py
+
 test-coverage: ## Run the tests with an HTML coverage report
 	go test -race -coverprofile=coverage.out ./...
 	go tool cover -html=coverage.out -o coverage.html

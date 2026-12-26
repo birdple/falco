@@ -38,7 +38,7 @@ const defaultWebPEffort = 4
 
 // defaultCacheTTL is used when SetCacheTTL is never called or is called with
 // a non-positive value.
-const defaultCacheTTL = 24 * time.Hour
+const defaultCacheTTL = 5 * time.Minute
 
 // defaultMaxPixels bounds both the decoded input and the produced output, in
 // pixels. libvips puts no ceiling on JPEG or PNG dimensions, so without one a
@@ -81,11 +81,6 @@ type VipsProcessor struct {
 	cacheTTL       time.Duration // per-entry LRU TTL; see SetCacheTTL
 	maxPixels      int64         // input and output pixel ceiling; see SetMaxPixels
 
-	// invalidatedAt records recent invalidations by object prefix; see
-	// staleFillWindow.
-	invalidatedMu sync.Mutex
-	invalidatedAt map[string]time.Time
-
 	// gaugesRefreshedAt is when the cache gauges were last sampled (unix ns).
 	gaugesRefreshedAt atomic.Int64
 }
@@ -120,6 +115,17 @@ func (p *VipsProcessor) checkPixels(img *vips.Image, what string) error {
 	return nil
 }
 
+// validateInputImage applies the same raster limits to sources and overlays.
+func (p *VipsProcessor) validateInputImage(img *vips.Image, what string) error {
+	if !allowedLoaders[img.Format()] {
+		return fmt.Errorf("%w: %s", ErrUnsupportedInput, img.Format())
+	}
+	if img.Bands() > 5 {
+		return fmt.Errorf("%w: %s has %d bands", ErrImageTooLarge, what, img.Bands())
+	}
+	return p.checkPixels(img, what)
+}
+
 // SetMaxConcurrency sets the maximum number of concurrent processing operations.
 // Must be called before processing starts. A value of 0 means unlimited.
 func (p *VipsProcessor) SetMaxConcurrency(n int) {
@@ -138,7 +144,7 @@ func (p *VipsProcessor) SetWebPEffort(effort int) {
 
 // SetCacheTTL sets how long a processed entry stays in the LRU cache, read
 // from CACHE_TTL_HOURS. It is the per-entry TTL; NewShardedCache's sweep
-// frequency is a different knob.
+// frequency is a different knob. Stored renders use versioned keys.
 func (p *VipsProcessor) SetCacheTTL(ttl time.Duration) {
 	if ttl > 0 {
 		p.cacheTTL = ttl
@@ -149,20 +155,9 @@ func (p *VipsProcessor) SetCacheTTL(ttl time.Duration) {
 // GenerateCacheKey; "" skips caching. It only writes to the cache, never
 // reads: the caller checks GetFromCache first.
 func (p *VipsProcessor) Process(ctx context.Context, input io.Reader, params *ProcessingParams, cacheKey string) (*ProcessedImage, error) {
-	// Read input data
-	inputData, err := io.ReadAll(input)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read input: %w", err)
-	}
-
-	// Capture input size for metrics before any potential release
-	inputSize := len(inputData)
-
 	m := metrics.Default()
-
-	// Processing slot (bounds concurrent operations). Measured under its own
-	// label ("semaphore_wait"), apart from "transform": from the outside,
-	// queueing and libvips work are indistinguishable without that split.
+	// Acquire a slot before buffering input, so waiters do not each hold a
+	// complete copy of their source while waiting to enter libvips.
 	if p.sem != nil {
 		waitStart := time.Now()
 		select {
@@ -173,6 +168,20 @@ func (p *VipsProcessor) Process(ctx context.Context, input io.Reader, params *Pr
 			return nil, ctx.Err()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var inputData []byte
+	if buf, ok := input.(*bytes.Buffer); ok {
+		inputData = buf.Bytes()
+	} else {
+		var err error
+		inputData, err = io.ReadAll(input)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read input: %w", err)
+		}
+	}
+	inputSize := len(inputData)
 
 	processStart := time.Now()
 
@@ -222,9 +231,8 @@ func (p *VipsProcessor) Process(ctx context.Context, input io.Reader, params *Pr
 	m.ImageProcessingSize.WithLabelValues("input").Observe(float64(inputSize))
 	m.ImageProcessingSize.WithLabelValues("output").Observe(float64(len(processedData)))
 
-	// Cache result under the caller-provided key (skip if empty, and skip a
-	// fill that may be racing an invalidation of the same object).
-	if p.cache != nil && cacheKey != "" && !p.recentlyInvalidated(cacheKey) {
+	// A late fill for an older generation cannot overwrite a newer key.
+	if p.cache != nil && cacheKey != "" && ctx.Err() == nil {
 		if err := p.cache.Set(cacheKey, processedData, p.cacheTTL); err != nil {
 			logger.Debug().Err(err).Msg("Processed image not cached")
 		}
@@ -281,7 +289,7 @@ func (p *VipsProcessor) applyPostResizeTransformations(img *vips.Image, params *
 	if err := applyPadding(img, params); err != nil {
 		return err
 	}
-	return applyWatermark(img, params)
+	return p.applyWatermark(img, params)
 }
 
 // loadImageForProcessing validates the header (loader allowlist + input pixel
@@ -295,12 +303,7 @@ func (p *VipsProcessor) loadImageForProcessing(inputData []byte, params *Process
 		return nil, false, fmt.Errorf("failed to load image: %w", err)
 	}
 
-	if !allowedLoaders[img.Format()] {
-		format := img.Format()
-		img.Close()
-		return nil, false, fmt.Errorf("%w: %s", ErrUnsupportedInput, format)
-	}
-	if err := p.checkPixels(img, "input"); err != nil {
+	if err := p.validateInputImage(img, "input"); err != nil {
 		img.Close()
 		return nil, false, err
 	}
@@ -1084,95 +1087,59 @@ func (p *VipsProcessor) refreshCacheGauges() {
 
 // GenerateCacheKey builds a deterministic cache key from an object key and
 // processing parameters. The object key names the original — the caller
-// includes the backend it lives in, not just its storage key — so the cache
-// can be checked before any I/O.
+// includes the backend it lives in. Delivery appends the source versions.
 func (p *VipsProcessor) GenerateCacheKey(objectKey string, params *ProcessingParams) string {
-	return generateCacheKey(objectKey, params)
+	return generateCacheKey(objectKey, params) + fmt.Sprintf(":v2:q%d:e%d:f%s:mp%d:w%d:h%d", p.defaultQuality, p.webpEffort, p.defaultFormat, p.maxPixels, p.maxDimensions.width, p.maxDimensions.height)
 }
 
-// staleFillWindow is how long after an invalidation a cache fill for the same
-// object is refused. A request that read the original just before a delete or
-// update finishes its encode after the invalidation ran; without this it would
-// put the old bytes back for a whole TTL. It covers the longest a fetch plus a
-// process can take on the delivery path.
-const staleFillWindow = time.Minute
+type matchingPurger interface {
+	PurgeMatching(func(string) bool) (int, error)
+}
 
-// InvalidateCache drops every cached variant of the given objects and returns
-// how many entries were removed.
-//
-// Every variant of an object shares the prefix generateCacheKey derives from
-// its object key, so one pass over the cache's keys handles any number of
-// objects — a prefix delete of thousands of keys costs one walk, not one per
-// key (on Redis, one SCAN rather than thousands).
+// InvalidateCache reclaims obsolete local entries. Shared caches expire
+// versioned entries naturally, avoiding a remote SCAN on every mutation.
 func (p *VipsProcessor) InvalidateCache(objectKeys ...string) int {
 	if len(objectKeys) == 0 {
 		return 0
 	}
-	prefixes := make(map[string]bool, len(objectKeys))
-	for _, k := range objectKeys {
-		prefixes[objectKeyPrefix(k)] = true
-	}
-	p.markInvalidated(prefixes)
-
-	if p.cache == nil {
+	if _, shared := p.cache.(matchingPurger); shared {
 		return 0
+	}
+	removed, _ := p.PurgeChecked(objectKeys...)
+	return removed
+}
+
+// PurgeChecked performs an explicit admin purge. No keys means all entries.
+func (p *VipsProcessor) PurgeChecked(objectKeys ...string) (int, error) {
+	if p.cache == nil {
+		return 0, nil
+	}
+	prefixes := make(map[string]bool, len(objectKeys))
+	for _, object := range objectKeys {
+		prefixes[objectKeyPrefix(object)] = true
+	}
+	match := func(key string) bool {
+		return len(prefixes) == 0 || (len(key) >= objectPrefixLen && prefixes[key[:objectPrefixLen]])
+	}
+	if remote, ok := p.cache.(matchingPurger); ok {
+		return remote.PurgeMatching(match)
 	}
 	removed := 0
 	for _, key := range p.cache.Keys() {
-		if len(key) >= objectPrefixLen && prefixes[key[:objectPrefixLen]] {
+		if match(key) {
 			p.cache.Delete(key)
 			removed++
 		}
 	}
-	return removed
+	return removed, nil
 }
 
-// markInvalidated records when each prefix was last invalidated, pruning
-// records that have aged out of the window.
-func (p *VipsProcessor) markInvalidated(prefixes map[string]bool) {
-	now := time.Now()
-	p.invalidatedMu.Lock()
-	defer p.invalidatedMu.Unlock()
-	if p.invalidatedAt == nil {
-		p.invalidatedAt = make(map[string]time.Time)
-	}
-	for prefix, at := range p.invalidatedAt {
-		if now.Sub(at) > staleFillWindow {
-			delete(p.invalidatedAt, prefix)
-		}
-	}
-	for prefix := range prefixes {
-		p.invalidatedAt[prefix] = now
-	}
-}
-
-// recentlyInvalidated reports whether a cache key's object was invalidated
-// within staleFillWindow.
-func (p *VipsProcessor) recentlyInvalidated(cacheKey string) bool {
-	if len(cacheKey) < objectPrefixLen {
-		return false
-	}
-	p.invalidatedMu.Lock()
-	defer p.invalidatedMu.Unlock()
-	at, ok := p.invalidatedAt[cacheKey[:objectPrefixLen]]
-	return ok && time.Since(at) <= staleFillWindow
-}
-
-// PurgeCache drops every cached variant and returns how many entries were
-// removed.
-//
-// The count comes from walking the keys rather than from the cache's own
-// Clear(), which reports nothing: an operator pressing "purge" has to be able
-// to tell an empty cache from a purge that did not run.
 func (p *VipsProcessor) PurgeCache() int {
-	if p.cache == nil {
-		return 0
+	n, err := p.PurgeChecked()
+	if err != nil {
+		logger.Warn().Err(err).Int("purged", n).Msg("Cache purge incomplete")
 	}
-	keys := p.cache.Keys()
-	for _, key := range keys {
-		p.cache.Delete(key)
-	}
-	return len(keys)
+	return n
 }
 
 // GetFromCache returns cached processed image bytes for the given key.

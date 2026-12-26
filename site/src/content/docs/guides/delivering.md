@@ -81,34 +81,20 @@ spellings — `?f=jpg` is `jpeg`.
 
 ## Two paths through the handler
 
-**With a transformation** — any of `w`, `h`, `q`, a crop, rotation, flip,
-gravity, colour, trim, padding or a watermark — the cache key is computable from
-the query string alone, before any storage I/O. A hit answers without ever
-contacting the backend. On a miss, concurrent requests for the same key share a
-single fetch, decode and encode rather than each doing their own; a client that
-hangs up stops waiting without cancelling the work for the others.
-
-**Without one** — the original as stored, or the original in another format —
-Falco starts by streaming from the backend:
-
-- If no format was asked for, or the one asked for (by `?f=` or by extension) is
-  the format the object is already stored in, the bytes stream straight through
-  and are **not** cached. There is no CPU work to amortise, and streaming keeps
-  memory flat regardless of file size. `/images/a1b2c3d4.webp` on an object
-  stored as WebP is this case.
-- If the format differs, it is a conversion: answered from the cache when it can
-  be, and cached once encoded.
-
-That difference is why an id served raw and the same id served at `?w=1200` behave
-differently under load, and why the cache metrics only ever move for the second.
+Falco checks object metadata first. An original in its stored format streams
+directly from storage. A format conversion follows the same path as a resize.
+For a versioned original, concurrent requests for one transformation share
+the fetch and encode. The last waiter leaving cancels outstanding work.
+An encoder already running in native code may finish before releasing its slot.
 
 ## Cache headers
 
 `Cache-Control` carries `max-age` for browsers and `s-maxage` for CDNs, from
-`CACHE_DEFAULT_MAX_AGE` and `CACHE_DEFAULT_SMAX_AGE`:
+`CACHE_DEFAULT_MAX_AGE` and `CACHE_DEFAULT_SMAX_AGE`, capped at 300 seconds
+for stored images because their contents can change:
 
 ```
-Cache-Control: public, max-age=31536000, s-maxage=31536000
+Cache-Control: public, max-age=300, s-maxage=300
 ```
 
 There is no `immutable`. The id is usually the hash of the content, but
@@ -119,20 +105,29 @@ CDN-fronted deployment that endpoint deserves thought.
 Override per request on a rendered response:
 
 ```
-?w=400&maxage=3600&smaxage=604800
+?w=400&maxage=60&smaxage=120
 ```
+
+Values above 300 seconds are capped for stored images. For signed URLs, both
+values are also capped at the remaining signature lifetime. A CDN must respect
+the origin headers and include the signature and expiry in its cache key.
+Previously cached responses need a CDN purge to apply the new policy immediately.
 
 A malformed value falls back to the default instead of failing the request — the
 useful response is still the image. Error responses are never cacheable: they
 carry `Cache-Control: no-store`, so a CDN does not keep a `404` for an image that
 is uploaded a moment later.
 
-Every response carries an `ETag`, and a rendering carries the same one whether
-it was just encoded or came from the cache. Both paths answer conditional
-requests with `304`: `If-None-Match` (a list of tags, `W/` tags and `*`
-included) and, without it, `If-Modified-Since` against the stored object's
-`Last-Modified` on the streaming path. Range requests work on transformed
-responses; a stream straight from storage answers `Accept-Ranges: none`.
+Jay originals use the stored SHA-256 as their strong `ETag`. Falco hashes
+rendered bytes on both fresh responses and cache hits. Other originals can
+return an opaque backend validator or omit `ETag` if none exists.
+A raw `HEAD` or matching `If-None-Match` needs just the metadata.
+A transformed `HEAD` can require a render on a miss.
+
+Jay serves a single byte range on an original, including suffix and open-ended
+ranges. A matching `If-Range` allows resumption. A mismatch returns the
+complete representation. A range outside the object returns 416 and
+`Content-Range: bytes */size`. Other streams can fall back to a full response.
 
 ## When it does not work
 
@@ -145,11 +140,13 @@ responses; a stream straight from storage answers `Accept-Ranges: none`.
 | 403 | `INVALID_SIGNATURE` | `HMAC_REQUIRED=true` and the `sig` is missing, wrong, or expired |
 | 404 | `IMAGE_NOT_FOUND` | No such object in that bucket |
 | 415 | `UNSUPPORTED_IMAGE` | The stored image is in a format libvips is not allowed to decode |
+| 422 | `SOURCE_TOO_LARGE` | Stored input exceeds `MAX_SOURCE_SIZE_MB` |
+| 503 | `OBJECT_CHANGED` | Source bytes or overlay changed while reading. Retry later |
 | 422 | `IMAGE_TOO_LARGE` | The source or the requested output is over `MAX_MEGAPIXELS` |
 | 422 | `PROCESSING_FAILED` | libvips could not decode or encode it |
 | 500 | `CONFIG_ERROR` | `HMAC_REQUIRE_EXPIRY` is unset or unparseable. Deliberate: the fallback would be accepting signed URLs that never expire |
 | 500 | `RETRIEVAL_ERROR` | The backend failed in a way that is not "not found" |
-| 503 | `STORAGE_UNAVAILABLE` | The bucket's circuit breaker is open. Retry later |
+| 503 | `STORAGE_UNAVAILABLE` | The backend is unavailable or over quota. Retry later |
 | 503 | `PROCESSING_BUSY` | No processing slot freed up in time. Retry later |
 
 Cosmetic parameters — `gravity`, `maxage`, `smaxage`, `pad_*`, `trim`, `orient`,

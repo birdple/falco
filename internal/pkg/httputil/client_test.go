@@ -198,9 +198,11 @@ func TestIsPrivateOrReservedIP(t *testing.T) {
 		{"8.8.8.8", false},
 		{"203.0.113.50", false},
 		{"1.1.1.1", false},
-		{"::1", true},                   // IPv6 loopback
-		{"::", true},                    // IPv6 unspecified
-		{"::ffff:127.0.0.1", true},      // IPv4-mapped loopback
+		{"::1", true},              // IPv6 loopback
+		{"::", true},               // IPv6 unspecified
+		{"::ffff:127.0.0.1", true}, // IPv4-mapped loopback
+		{"64:ff9b:1::7f00:1", true},
+		{"64:ff9b:1:7f00:1::", true},
 		{"64:ff9b::7f00:1", true},       // NAT64-embedded 127.0.0.1
 		{"2002:7f00:1::", true},         // 6to4-embedded 127.0.0.1
 		{"224.0.0.1", true},             // Multicast

@@ -8,18 +8,19 @@ import (
 
 // ImageMetadata holds metadata about stored images
 type ImageMetadata struct {
-	ID           string    `json:"id"`
-	StorageKey   string    `json:"storage_key,omitempty"`
-	OriginalName string    `json:"original_name"`
-	Format       string    `json:"format"`
-	Size         int64     `json:"size"`
-	Width        int       `json:"width"`
-	Height       int       `json:"height"`
-	ContentType  string    `json:"content_type"`
-	MaxAge       int       `json:"maxage,omitzero"`
-	SMaxAge      int       `json:"smaxage,omitzero"`
-	CreatedAt    time.Time `json:"created_at"`
-	ETag         string    `json:"etag,omitempty"`
+	ID             string    `json:"id"`
+	StorageKey     string    `json:"storage_key,omitempty"`
+	OriginalName   string    `json:"original_name"`
+	Format         string    `json:"format"`
+	Size           int64     `json:"size"`
+	Width          int       `json:"width"`
+	Height         int       `json:"height"`
+	ContentType    string    `json:"content_type"`
+	MaxAge         int       `json:"maxage,omitzero"`
+	SMaxAge        int       `json:"smaxage,omitzero"`
+	CreatedAt      time.Time `json:"created_at"`
+	ETag           string    `json:"etag,omitempty"`
+	ChecksumSHA256 string    `json:"-"`
 	// OwnerID is the opaque identifier (supplied by the caller via X-Owner-Id
 	// on upload) of the entity that owns this image. Falco does not interpret
 	// it — it is used only to enforce per-image authorization on mutating
@@ -128,6 +129,12 @@ type Reader interface {
 	// closed unread.
 	Stat(ctx context.Context, key string) (*ImageMetadata, error)
 	Exists(ctx context.Context, key string) (bool, error)
+}
+
+// RangeReader reads a byte range; metadata describes the complete object.
+// A non-positive length reads to the end. The caller must close the reader.
+type RangeReader interface {
+	RetrieveRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, *ImageMetadata, error)
 }
 
 // Writer defines the interface for writing operations

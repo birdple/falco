@@ -131,7 +131,7 @@ func TestNormalizeHexColor(t *testing.T) {
 	}
 }
 
-func TestInvalidateCache_OnePassAndStaleFillRefused(t *testing.T) {
+func TestInvalidateCache_OnePassAndImmediateRefill(t *testing.T) {
 	p := NewVipsProcessor(10, 85, FormatWebP, 4096, 4096)
 	c := cache.NewLRUCache(1<<20, time.Minute)
 	defer c.Stop()
@@ -151,14 +151,14 @@ func TestInvalidateCache_OnePassAndStaleFillRefused(t *testing.T) {
 		t.Fatal("an unrelated object was invalidated")
 	}
 
-	// A render that started before the invalidation must not put the old
-	// bytes back.
+	// A fresh generation can be cached immediately after a mutation.
+	keyA += ":new"
 	img := encodedPNG(t, 32, 32)
 	if _, err := p.Process(context.Background(), bytes.NewReader(img), &ProcessingParams{Width: 100}, keyA); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := c.Get(keyA); ok {
-		t.Fatal("a fill racing an invalidation repopulated the cache")
+	if _, ok := c.Get(keyA); !ok {
+		t.Fatal("the new generation was not cached")
 	}
 }
 
@@ -196,4 +196,59 @@ func encodedPNG(t *testing.T, w, h int) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestProcessValidatesWatermarkAndBands(t *testing.T) {
+	p := NewVipsProcessor(10, 85, FormatWebP, 4096, 4096)
+	p.SetMaxPixels(64 * 64)
+	base := encodedPNG(t, 32, 32)
+	for _, tc := range []struct {
+		name      string
+		watermark []byte
+		want      error
+	}{
+		{"oversized watermark", encodedPNG(t, 65, 64), ErrImageTooLarge},
+		{"unsupported watermark", []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>`), ErrUnsupportedInput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.Process(context.Background(), bytes.NewReader(base), &ProcessingParams{WatermarkImage: tc.watermark}, "")
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+	img, err := vips.NewBlack(8, 8, &vips.BlackOptions{Bands: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Close()
+	data, err := img.TiffsaveBuffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name              string
+		source, watermark []byte
+	}{
+		{"source", data, nil}, {"watermark", base, data},
+	} {
+		t.Run(tc.name+" with six bands", func(t *testing.T) {
+			_, err := p.Process(context.Background(), bytes.NewReader(tc.source), &ProcessingParams{WatermarkImage: tc.watermark}, "")
+			if !errors.Is(err, ErrImageTooLarge) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}
+
+func TestVersionedCacheHonorsConfiguredTTL(t *testing.T) {
+	p := NewVipsProcessor(10, 85, FormatWebP, 4096, 4096)
+	p.SetCacheTTL(24 * time.Hour)
+	if p.cacheTTL != 24*time.Hour {
+		t.Fatalf("cache TTL = %v", p.cacheTTL)
+	}
+	p.SetCacheTTL(time.Minute)
+	if p.cacheTTL != time.Minute {
+		t.Fatalf("short cache TTL = %v", p.cacheTTL)
+	}
 }

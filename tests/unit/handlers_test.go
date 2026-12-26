@@ -83,6 +83,7 @@ func TestHandleDelivery_Success(t *testing.T) {
 		Size:        int64(len(imageData)),
 	}
 
+	mockStorage.On("Stat", mock.Anything, "test-key").Return(expectedMetadata, nil).Maybe()
 	mockStorage.On("Retrieve", mock.Anything, "test-key").
 		Return(io.NopCloser(bytes.NewReader(imageData)), expectedMetadata, nil)
 

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/birdple/falco/internal/api/utils"
 	"github.com/birdple/falco/internal/pkg/httputil"
@@ -155,7 +154,7 @@ func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := h.proxyCacheKey(rawURL, params)
 	if cachedData, found := h.imageProcessor.GetFromCache(cacheKey); found {
-		h.serveImage(w, r, bytes.NewReader(cachedData), h.buildProxyCachedMetadata(cacheKey, params.Format, len(cachedData)))
+		h.serveBytes(w, r, cachedData, h.buildProxyCachedMetadata(cacheKey, params.Format, len(cachedData)))
 		return
 	}
 
@@ -166,28 +165,23 @@ func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch + process, deduplicated by cacheKey: sf.Do collapses N concurrent
 	// requests for the same URL and parameters into one fetch+decode+encode.
-	ch := h.sf.DoChan(cacheKey, func() (any, error) {
-		return h.fetchAndProcessRemote(rawURL, cacheKey, params)
+	value, err := h.sf.Do(r.Context(), cacheKey, func(workCtx context.Context) (any, error) {
+		return h.fetchAndProcessRemote(workCtx, rawURL, cacheKey, params)
 	})
-	var res singleflight.Result
-	select {
-	case res = <-ch:
-	case <-r.Context().Done():
+	if r.Context().Err() != nil {
 		return
 	}
-
-	if res.Err != nil {
-		if fe, ok := errors.AsType[*fetchError](res.Err); ok {
+	if err != nil {
+		if fe, ok := errors.AsType[*fetchError](err); ok {
 			h.sendError(w, fe.status, fe.code, fe.message)
 		} else {
-			logger.Error().Err(res.Err).Str("url", rawURL).Msg("Unexpected proxy singleflight error")
+			logger.Error().Err(err).Str("url", rawURL).Msg("Unexpected proxy flight error")
 			h.sendError(w, http.StatusBadGateway, "FETCH_FAILED", "Failed to fetch external image")
 		}
 		return
 	}
-
-	result := res.Val.(*deliveryResult)
-	h.serveImage(w, r, bytes.NewReader(result.data), result.meta)
+	result := value.(*deliveryResult)
+	h.serveBytes(w, r, result.data, result.meta)
 }
 
 // proxyTarget is a proxy request whose destination has been validated.
@@ -290,11 +284,7 @@ func envPositiveInt(name string, fallback, maxValue int) int {
 
 // buildProxyCachedMetadata describes proxied bytes served from the LRU cache.
 //
-// CreatedAt is a fixed epoch rather than time.Now(): cacheKey is already a
-// content hash of (url, format, w, h, q, fit), so any real timestamp would be
-// arbitrary — and a moving one changes the ETag on every response (base.go
-// folds CreatedAt.Unix() into it), which defeats conditional GETs at the CDN
-// edge.
+// The rendered bytes supply the validator. An epoch suppresses Last-Modified.
 func (h *Handler) buildProxyCachedMetadata(cacheKey, format string, size int) *storage.ImageMetadata {
 	return &storage.ImageMetadata{
 		ID:          cacheKey,
@@ -320,7 +310,7 @@ func (h *Handler) buildProxyCachedMetadata(cacheKey, format string, size int) *s
 // cost a fetch every time. Timeouts, connection errors, upstream 403/429/5xx and
 // processing failures are NOT remembered: they can be transient, and caching
 // them would keep serving an error after the cause is gone.
-func (h *Handler) fetchAndProcessRemote(rawURL, cacheKey string, params *processor.ProcessingParams) (*deliveryResult, error) {
+func (h *Handler) fetchAndProcessRemote(ctx context.Context, rawURL, cacheKey string, params *processor.ProcessingParams) (*deliveryResult, error) {
 	// Re-check transform cache: a sibling request may have just populated it
 	// while this goroutine was queued behind sf.Do's internal lock.
 	if cachedData, found := h.imageProcessor.GetFromCache(cacheKey); found {
@@ -330,7 +320,15 @@ func (h *Handler) fetchAndProcessRemote(rawURL, cacheKey string, params *process
 		}, nil
 	}
 
-	src, err := h.fetchRemoteSource(rawURL)
+	admitCtx, cancel := context.WithTimeout(ctx, outboundFetchTimeout)
+	defer cancel()
+	release, busy := h.admit(admitCtx, proxyMaxBodyBytes)
+	if busy != nil {
+		return nil, busy
+	}
+	defer release()
+
+	src, err := h.fetchRemoteSource(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -342,9 +340,9 @@ func (h *Handler) fetchAndProcessRemote(rawURL, cacheKey string, params *process
 	// (could be a transient libvips/memory hiccup), so retrying on the
 	// next request is the right default. Duration (semaphore_wait +
 	// transform) is recorded inside Process() itself — vips_processor.go.
-	processCtx, processCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	processCtx, processCancel := context.WithTimeout(ctx, 20*time.Second)
 	defer processCancel()
-	processedImage, err := h.imageProcessor.Process(processCtx, bytes.NewReader(src.body), params, cacheKey)
+	processedImage, err := h.imageProcessor.Process(processCtx, bytes.NewBuffer(src.body), params, cacheKey)
 	if err != nil {
 		m.ImageProcessingTotal.WithLabelValues(src.inputLabel, params.Format, "error").Inc()
 		logger.Warn().Err(err).Str("url", rawURL).Msg("Failed to process proxy image")
@@ -365,11 +363,7 @@ func (h *Handler) fetchAndProcessRemote(rawURL, cacheKey string, params *process
 		Width:       processedImage.Metadata.Width,
 		Height:      processedImage.Metadata.Height,
 		ContentType: processedImage.Metadata.ContentType,
-		// Stable epoch, not processedImage.Metadata.CreatedAt (time.Now()):
-		// see the cache-hit branch above — the same cacheKey must always
-		// produce the same ETag, whether served from cold processing or a
-		// warm LRU hit.
-		CreatedAt: time.Unix(0, 0),
+		CreatedAt:   time.Unix(0, 0),
 		// Proxy responses get long CDN TTLs; no per-request override.
 		MaxAge:  proxyMaxAge,
 		SMaxAge: proxySMaxAge,
@@ -388,7 +382,7 @@ type proxySource struct {
 // fetchRemoteSource returns the original upstream bytes for rawURL, hitting the
 // short-lived source LRU first and deduplicating concurrent fetches across
 // different output widths via proxySourceSF.
-func (h *Handler) fetchRemoteSource(rawURL string) (*proxySource, error) {
+func (h *Handler) fetchRemoteSource(ctx context.Context, rawURL string) (*proxySource, error) {
 	if src, ok := h.getProxySource(rawURL); ok {
 		return src, nil
 	}
@@ -398,7 +392,7 @@ func (h *Handler) fetchRemoteSource(rawURL string) (*proxySource, error) {
 		return nil, fe
 	}
 
-	val, err, _ := h.proxySourceSF.Do(rawURL, func() (any, error) {
+	val, err := h.proxySourceSF.Do(ctx, rawURL, func(workCtx context.Context) (any, error) {
 		if src, ok := h.getProxySource(rawURL); ok {
 			return src, nil
 		}
@@ -414,7 +408,7 @@ func (h *Handler) fetchRemoteSource(rawURL string) (*proxySource, error) {
 		// the proxy into an open image relay (and poison the LRU under a cache
 		// key derived from the allowed URL).
 		fetchCtx, fetchCancel := context.WithTimeout(
-			httputil.WithHostAllowlist(context.Background(), cachedProxyAllowedHosts()),
+			httputil.WithHostAllowlist(workCtx, cachedProxyAllowedHosts()),
 			10*time.Second,
 		)
 		defer fetchCancel()

@@ -107,3 +107,55 @@ func TestLoadFromEnv_InvalidPoolSizeIsReported(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "STORAGE_BUCKET_MAIN_POOL_SIZE")
 }
+
+func TestLoadRequiresExplicitSecuritySwitches(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("API_KEY_REQUIRED", "")
+	t.Setenv("HMAC_REQUIRED", "")
+	_, err := NewLoader().Load()
+	require.ErrorContains(t, err, "security.api_key_required must be explicitly set")
+	t.Setenv("API_KEY_REQUIRED", "false")
+	_, err = NewLoader().Load()
+	require.ErrorContains(t, err, "security.hmac_required must be explicitly set")
+	t.Setenv("HMAC_REQUIRED", "false")
+	_, err = NewLoader().Load()
+	require.Error(t, err) // Storage is still required.
+	assert.NotContains(t, err.Error(), "must be explicitly set")
+}
+
+func TestLoadRequiresExpiryPolicyWhenSigningEnabled(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("API_KEY_REQUIRED", "true")
+	t.Setenv("HMAC_REQUIRED", "true")
+	for _, value := range []string{"", "maybe"} {
+		t.Setenv("HMAC_REQUIRE_EXPIRY", value)
+		_, err := NewLoader().Load()
+		require.ErrorContains(t, err, "HMAC_REQUIRE_EXPIRY must be set")
+	}
+	t.Setenv("HMAC_REQUIRE_EXPIRY", "true")
+	_, err := NewLoader().Load()
+	require.Error(t, err) // The remaining required configuration is absent.
+	assert.NotContains(t, err.Error(), "HMAC_REQUIRE_EXPIRY must be set")
+}
+
+func TestProcessingBudgetEnvironment(t *testing.T) {
+	t.Setenv("PROCESSING_MAX_IN_FLIGHT", "3")
+	t.Setenv("PROCESSING_MAX_QUEUED", "7")
+	t.Setenv("PROCESSING_MEMORY_MB", "96")
+	t.Setenv("PROCESSING_QUEUE_TIMEOUT_MS", "250")
+	t.Setenv("MAX_SOURCE_SIZE_MB", "40")
+	l := &loader{defaults: NewDefaultsProvider(), validator: NewValidator()}
+	v := viper.New()
+	l.defaults.SetDefaults(v)
+	require.NoError(t, l.loadFromEnv(v))
+	var cfg Config
+	require.NoError(t, v.Unmarshal(&cfg))
+	assert.Equal(t, 3, cfg.Processing.MaxInFlight)
+	assert.Equal(t, 7, cfg.Processing.MaxQueued)
+	assert.Equal(t, 96, cfg.Processing.MemoryMB)
+	assert.Equal(t, 250, cfg.Processing.QueueTimeoutMS)
+	assert.Equal(t, 40, cfg.Processing.MaxSourceSizeMB)
+	require.NoError(t, (&validator{}).validateProcessing(&cfg))
+	cfg.Processing.MemoryMB = 32
+	require.Error(t, (&validator{}).validateProcessing(&cfg))
+}

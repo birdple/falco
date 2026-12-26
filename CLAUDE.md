@@ -74,7 +74,7 @@ Las que **no** pasan por ese mapa y se leen con `os.Getenv`:
 
 | Variable | Dónde se lee | Si falta |
 |---|---|---|
-| `HMAC_REQUIRE_EXPIRY` | `internal/api/handlers/delivery.go` | `/api/v1/images/*` responde 500. Es a propósito: el default sería aceptar URLs firmadas que nunca caducan. |
+| `HMAC_REQUIRE_EXPIRY` | `internal/api/handlers/delivery.go` | Con HMAC activo, el arranque falla. El default aceptaría URLs firmadas que nunca caducan. |
 | `PROXY_ALLOWED_HOSTS` | `internal/api/handlers/proxy.go` | cae a un allowlist compilado |
 | `WATERMARK_ALLOWED_HOSTS` | `internal/api/handlers/watermark_source.go` | `?wm_url=` responde 403. A propósito no hay fallback: abrirlo convertiría una URL de imagen en un fetch externo arbitrario |
 | `PROXY_MAX_WIDTH`, `PROXY_DEFAULT_QUALITY` | `internal/api/handlers/proxy.go` | caen a sus constantes |
@@ -166,14 +166,11 @@ así que subir dos veces lo mismo cae en la misma clave y jay, que es idempotent
 por clave, lo trata como no-op. Una key scoped no puede pisar un objeto de otro
 owner: con `?id=` es un 409, con id de hash se devuelve el existente intacto.
 
-**Delivery tiene dos caminos.** Sin transformaciones (`deliverRaw`), se hace
-stream directo desde jay y no se cachea: no hay CPU que compartir y el streaming
-mantiene la memoria plana. Si sólo se pide formato (`/images/abc.webp`) y el
-guardado ya coincide, también es stream; si hay que convertir, se mira la cache
-antes y se cachea después. Con transformaciones (`deliverProcessed`), la clave de
-cache es computable sólo del query, así que se responde desde cache antes de
-tocar jay; en miss, un `singleflight` (`DoChan`, el que cuelga deja de esperar)
-comparte fetch + decode + encode entre todos los requests de la misma clave.
+**Delivery consulta Stat antes de servir.** El original se transmite sin
+buffer y Jay permite rangos. Las conversiones de formato y transformaciones
+comparten trabajo por versión del original, receta y marca de agua. La última
+desconexión cancela el trabajo pendiente. El control de admisión reserva
+bytes de entrada antes de abrir el stream de transformación.
 
 **La clave de cache incluye el backend.** `backendNamespace` + storage key
 (`cacheObjectKey`) es el objeto; `generateCacheKey` le suma cada parámetro que
@@ -195,23 +192,15 @@ más de `MAX_MEGAPIXELS`. Casi todos tienen alias largo (`w|width`, `q|quality`,
 default de formato, que es lo que permite cachear por extensión en un CDN.
 
 **La marca de agua es la excepción a la regla de "cosmético = default".** `wm`
-(id en el propio storage) o `wm_url` (URL externa) se resuelven en
-`fetchAndProcess`, o sea sólo en el miss de cache, y **cualquier fallo se
-reporta** (403/404/422/502): una imagen servida sin la marca que se pidió es
-idéntica a una que funcionó. `wm_url` exige `WATERMARK_ALLOWED_HOSTS`; sin esa
-variable se rechaza, nunca se abre. `wm` se lee por el MISMO backend que la
-imagen, así que un scope no se puede saltar pidiendo la marca de otro bucket.
+(id en el mismo backend) se valida por versión antes de servir el render.
+`wm_url` requiere `WATERMARK_ALLOWED_HOSTS` y se identifica por el hash del
+contenido descargado. Una marca ausente o inválida causa un error visible.
 
-**La cache es sólo de transformadas y vive en RAM.** Un reinicio la pierde
-entera y el siguiente request paga jay + decode + encode; nunca pierde datos,
-porque los originales están en jay, pero un redeploy en hora pico se nota.
-`CACHE_SIZE_MB` es el techo (256 por default) y en `0` desactiva la cache en
-proceso. `CACHE_TTL_HOURS` es el TTL por entrada y `CACHE_CLEANUP_INTERVAL` la
-frecuencia del barrido: son knobs distintos y confundirlos deja
-`CACHE_TTL_HOURS` como no-op. Delete/update/upload invalidan en una sola pasada
-(`InvalidateCache`), y un fill que corre contra una invalidación en el último
-minuto no se cachea. Con varias réplicas y cache en proceso, la invalidación
-sólo llega a la que atendió el request: para eso está Redis.
+**La caché de transformaciones puede ser LRU o Redis.** El TTL de una entrada
+es `CACHE_TTL_HOURS`. Las versiones previas dejan de seleccionarse aunque
+termine tarde un render. El TTL de HTTP para imágenes almacenadas tiene
+un máximo de 300 segundos. `make test-jay` compila ambos proyectos desde
+directorios vecinos y verifica el flujo con dos procesos de Falco.
 
 **El proxy es público por defecto para navegadores** (protegido por `PROXY_ALLOWED_HOSTS`
 y guardias SSRF). Si se activa `PROXY_HMAC_REQUIRED=true`, exige firma HMAC igual que
@@ -296,12 +285,10 @@ byte. Si falla, se ajusta el tag, nunca el test.
   está versionado y nada lo actualiza. godotenv no
   pisa lo que ya está en el entorno, pero si dependes de él para arrancar vas a
   levantar un falco filesystem en 8080 creyendo que es el del stack.
-- **Sin `API_KEY_REQUIRED` ni `HMAC_REQUIRED`, la API arranca abierta.** Ninguna
-  de las dos tiene default en viper, así que ausente vale `false` y la
-  validación no las exige (sí exige que vayan juntas). Esto contradice la regla
-  del raíz sobre features opcionales sin configurar; en el stack lo tapa el
-  docker-compose, que pone ambas en `"true"`. **El panel no cae en esto**: sin
-  ninguna key configurada se niega a servir en vez de abrirse con scope admin.
+- **`API_KEY_REQUIRED` y `HMAC_REQUIRED` deben declararse explícitamente.** El
+  arranque falla si falta cualquiera; ambas deben coincidir. El `config.yaml`
+  local fija ambas en `false`, mientras el Compose del stack fija `true`.
+  Con HMAC activo, `HMAC_REQUIRE_EXPIRY` también debe declararse.
 - **Un `?b=` que no se puede honrar es un `400 UNKNOWN_BUCKET`, y el
   puente son los alias.** El orden de resolución es: nombre del registry (o
   alias declarado) → cambio real de bucket remoto (sólo S3/R2, que son los

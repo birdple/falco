@@ -115,27 +115,43 @@ func (r *RedisCache) Delete(key string) {
 	r.client.Del(ctx, prefixedKey(key))
 }
 
-// Clear removes only Falco-namespaced keys using SCAN (non-blocking).
-// This is safe for shared Redis instances unlike FLUSHDB.
-func (r *RedisCache) Clear() {
+// PurgeMatching scans only Falco keys and counts confirmed removals.
+// Returning a partial count with the error keeps admin responses honest.
+func (r *RedisCache) PurgeMatching(match func(string) bool) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
 	var cursor uint64
+	removed := 0
 	for {
-		keys, nextCursor, err := r.client.Scan(ctx, cursor, keyPrefix+"*", 100).Result()
+		keys, next, err := r.client.Scan(ctx, cursor, keyPrefix+"*", 100).Result()
 		if err != nil {
 			r.failures.Add(1)
-			logger.Warn().Err(err).Msg("Redis SCAN failed: Clear() stopped early, some keys remain")
-			return
+			return removed, err
 		}
-		if len(keys) > 0 {
-			r.client.Unlink(ctx, keys...)
+		batch := keys[:0]
+		for _, key := range keys {
+			if match(key[len(keyPrefix):]) {
+				batch = append(batch, key)
+			}
 		}
-		cursor = nextCursor
-		if cursor == 0 {
-			break
+		if len(batch) > 0 {
+			count, err := r.client.Unlink(ctx, batch...).Result()
+			if err != nil {
+				r.failures.Add(1)
+				return removed, err
+			}
+			removed += int(count)
 		}
+		if next == 0 {
+			return removed, nil
+		}
+		cursor = next
+	}
+}
+
+func (r *RedisCache) Clear() {
+	if _, err := r.PurgeMatching(func(string) bool { return true }); err != nil {
+		logger.Warn().Err(err).Msg("Redis cache clear incomplete")
 	}
 }
 

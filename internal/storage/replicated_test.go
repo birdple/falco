@@ -331,3 +331,53 @@ func TestRegistry_CloseAll(t *testing.T) {
 	assert.Empty(t, failures)
 	assert.Equal(t, int64(1), backup.stores.Load())
 }
+
+type unavailableReadBackend struct{ *fastBackend }
+
+func (*unavailableReadBackend) Stat(context.Context, string) (*ImageMetadata, error) {
+	return nil, ErrStorageUnavailable
+}
+func (*unavailableReadBackend) Retrieve(context.Context, string) (io.ReadCloser, *ImageMetadata, error) {
+	return nil, nil, ErrStorageUnavailable
+}
+func (*unavailableReadBackend) RetrieveRange(context.Context, string, int64, int64) (io.ReadCloser, *ImageMetadata, error) {
+	return nil, nil, ErrStorageUnavailable
+}
+
+type missingRangeBackend struct{ *fastBackend }
+
+func (*missingRangeBackend) RetrieveRange(context.Context, string, int64, int64) (io.ReadCloser, *ImageMetadata, error) {
+	return nil, nil, ErrImageNotFound
+}
+
+func TestReplicatedStorage_ReportsFallbackFailure(t *testing.T) {
+	rs := NewReplicatedStorage(&missingRangeBackend{&fastBackend{}}, []BackupTarget{
+		{Backend: &unavailableReadBackend{&fastBackend{}}, Mode: ReplicationReadFallback},
+		{Backend: &missingRangeBackend{&fastBackend{}}, Mode: ReplicationReadFallback},
+	})
+	_, err := rs.Stat(t.Context(), "k")
+	require.ErrorIs(t, err, ErrStorageUnavailable)
+	_, _, err = rs.Retrieve(t.Context(), "k")
+	require.ErrorIs(t, err, ErrStorageUnavailable)
+	_, _, err = rs.RetrieveRange(t.Context(), "k", 0, 1)
+	require.ErrorIs(t, err, ErrStorageUnavailable)
+}
+
+func TestReplicatedStorage_UsesLaterHealthyFallback(t *testing.T) {
+	fallback, err := NewFilesystemStorage(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, fallback.Store(t.Context(), "k", strings.NewReader("data"), &ImageMetadata{ID: "k"}))
+	rs := NewReplicatedStorage(&fastBackend{}, []BackupTarget{
+		{Backend: &unavailableReadBackend{&fastBackend{}}, Mode: ReplicationReadFallback},
+		{Backend: fallback, Mode: ReplicationReadFallback},
+	})
+	meta, err := rs.Stat(t.Context(), "k")
+	require.NoError(t, err)
+	require.Equal(t, "k", meta.ID)
+	r, _, err := rs.Retrieve(t.Context(), "k")
+	require.NoError(t, err)
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, "data", string(b))
+}

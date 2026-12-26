@@ -369,6 +369,12 @@ func s3Contents(contents []types.Object) []ListResult {
 func isNotFoundError(err error) bool {
 	var notFound *types.NotFound
 	var noSuchKey *types.NoSuchKey
-	return errors.As(err, &notFound) || errors.As(err, &noSuchKey) ||
-		err.Error() == "NotFound" || strings.Contains(err.Error(), "NoSuchKey")
+	if errors.As(err, &notFound) || errors.As(err, &noSuchKey) {
+		return true
+	}
+	var apiErr interface{ ErrorCode() string }
+	if errors.As(err, &apiErr) {
+		return apiErr.ErrorCode() == "NoSuchKey" || apiErr.ErrorCode() == "NotFound" || apiErr.ErrorCode() == "404"
+	}
+	return false
 }

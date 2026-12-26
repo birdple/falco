@@ -454,6 +454,21 @@ func (v *validator) validateProcessing(config *Config) error {
 		return fmt.Errorf("invalid max file size: %d MB (must be >= 1)", config.Processing.MaxFileSizeMB)
 	}
 
+	for name, value := range map[string]int{
+		"max source size":   config.Processing.MaxSourceSizeMB,
+		"max in flight":     config.Processing.MaxInFlight,
+		"max queued":        config.Processing.MaxQueued,
+		"processing memory": config.Processing.MemoryMB,
+		"queue timeout":     config.Processing.QueueTimeoutMS,
+	} {
+		if value < 0 || value > 1_000_000 {
+			return fmt.Errorf("invalid %s: %d", name, value)
+		}
+	}
+	if config.Processing.MemoryMB > 0 && (config.Processing.MaxFileSizeMB > config.Processing.MemoryMB || config.Processing.MaxSourceSizeMB > config.Processing.MemoryMB || config.Processing.MemoryMB < 10) {
+		return fmt.Errorf("processing memory must cover upload, storage source and proxy limits")
+	}
+
 	if config.Processing.MaxMegapixels < 0 {
 		return fmt.Errorf("invalid max megapixels: %d (must be >= 0; 0 means the built-in default)", config.Processing.MaxMegapixels)
 	}

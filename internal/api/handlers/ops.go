@@ -180,19 +180,30 @@ func (h *Handler) HandleCachePurge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	query := r.URL.Query()
-	if key := strings.TrimSpace(query.Get("key")); key != "" {
-		// Cache entries belong to a backend, so a per-key purge names one
-		// too: ?b= / ?storage=, the default bucket when neither is given.
+	result := PurgeResponse{Scope: "all", Key: strings.TrimSpace(query.Get("key"))}
+	var objects []string
+	if result.Key != "" {
+		result.Scope = "key"
 		namespace := h.backendNamespace(query.Get("storage"), utils.QueryParam(query, "b", "bucket"))
-		removed := h.imageProcessor.InvalidateCache(cacheObjectKey(namespace, key))
-		logger.Info().Str("key", key).Int("purged", removed).Msg("Cache purged for key")
-		writeJSON(w, http.StatusOK, PurgeResponse{Success: true, Purged: removed, Scope: "key", Key: key})
-		return
+		objects = []string{cacheObjectKey(namespace, result.Key)}
 	}
-
-	removed := h.imageProcessor.PurgeCache()
-	logger.Info().Int("purged", removed).Msg("Cache purged")
-	writeJSON(w, http.StatusOK, PurgeResponse{Success: true, Purged: removed, Scope: "all"})
+	if checked, ok := h.imageProcessor.(interface{ PurgeChecked(...string) (int, error) }); ok {
+		var err error
+		result.Purged, err = checked.PurgeChecked(objects...)
+		if err != nil {
+			logger.Error().Err(err).Int("purged", result.Purged).Msg("Cache purge incomplete")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusServiceUnavailable, result)
+			return
+		}
+	} else if result.Key != "" {
+		result.Purged = h.imageProcessor.InvalidateCache(objects...)
+	} else {
+		result.Purged = h.imageProcessor.PurgeCache()
+	}
+	result.Success = true
+	writeJSON(w, http.StatusOK, result)
 }
 
 // BackendHealth is one backend's entry in the readiness response.

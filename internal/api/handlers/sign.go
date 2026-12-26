@@ -93,6 +93,27 @@ func (h *Handler) HandleSignURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Signing must honour the same expiry policy as delivery.
+	if h.config.Security.HMACRequired || (isProxyPath && h.config.Security.ProxyHMACRequired) {
+		required, policyErr := hmacRequireExpiry()
+		if policyErr != nil {
+			h.sendError(w, http.StatusInternalServerError, "CONFIG_ERROR", "server HMAC expiry policy not configured")
+			return
+		}
+		if required && req.ExpiresIn <= 0 && req.ExpiresAt <= 0 {
+			h.sendError(w, http.StatusBadRequest, "INVALID_EXPIRY", "Expiry is required")
+			return
+		}
+	}
+	if req.ExpiresIn < 0 || req.ExpiresAt < 0 || (req.ExpiresIn > 0 && req.ExpiresAt > 0) {
+		h.sendError(w, http.StatusBadRequest, "INVALID_EXPIRY", "Specify one valid expiry")
+		return
+	}
+	if req.ExpiresIn > int64(maxSignedURLLifetime/time.Second) {
+		h.sendError(w, http.StatusBadRequest, "INVALID_EXPIRY", "Expiry exceeds maximum lifetime")
+		return
+	}
+
 	// Resolve expiry. If caller supplied neither, no expiry is appended.
 	var expUnix int64
 	if req.ExpiresAt > 0 {
@@ -102,6 +123,10 @@ func (h *Handler) HandleSignURL(w http.ResponseWriter, r *http.Request) {
 	}
 	// An expiry centuries away is no expiry at all, and would make
 	// HMAC_REQUIRE_EXPIRY=true meaningless.
+	if expUnix > 0 && expUnix <= time.Now().Unix() {
+		h.sendError(w, http.StatusBadRequest, "INVALID_EXPIRY", "Expiry must be in the future")
+		return
+	}
 	if expUnix > time.Now().Add(maxSignedURLLifetime).Unix() {
 		h.sendError(w, http.StatusBadRequest, "INVALID_EXPIRY",
 			fmt.Sprintf("Expiry may be at most %d days away", int(maxSignedURLLifetime.Hours()/24)))

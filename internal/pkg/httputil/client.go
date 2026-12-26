@@ -277,17 +277,18 @@ var privateOrReservedRanges = parseCIDRs([]string{
 	"0.0.0.0/8",
 	"100.64.0.0/10", // Carrier-grade NAT
 	"192.0.0.0/24",
-	"198.18.0.0/15", // Benchmarking
-	"224.0.0.0/4",   // Multicast
-	"240.0.0.0/4",   // Reserved (includes 255.255.255.255)
-	"fc00::/7",      // IPv6 unique local
-	"fe80::/10",     // IPv6 link-local
-	"fec0::/10",     // IPv6 site-local (deprecated, still routable inward)
-	"::1/128",       // IPv6 loopback
-	"::/128",        // IPv6 unspecified
-	"ff00::/8",      // IPv6 multicast
-	"64:ff9b::/96",  // NAT64 — embeds an IPv4 address the checks above cannot see
-	"2002::/16",     // 6to4 — same, embeds IPv4 (2002:7f00:1:: is 127.0.0.1)
+	"198.18.0.0/15",  // Benchmarking
+	"224.0.0.0/4",    // Multicast
+	"240.0.0.0/4",    // Reserved (includes 255.255.255.255)
+	"fc00::/7",       // IPv6 unique local
+	"fe80::/10",      // IPv6 link-local
+	"fec0::/10",      // IPv6 site-local (deprecated, still routable inward)
+	"::1/128",        // IPv6 loopback
+	"::/128",         // IPv6 unspecified
+	"ff00::/8",       // IPv6 multicast
+	"64:ff9b:1::/48", // NAT64 local-use translation prefix
+	"64:ff9b::/96",   // NAT64 — embeds an IPv4 address the checks above cannot see
+	"2002::/16",      // 6to4 — same, embeds IPv4 (2002:7f00:1:: is 127.0.0.1)
 })
 
 // isPrivateOrReservedIP checks if an IP is in a private or reserved range.

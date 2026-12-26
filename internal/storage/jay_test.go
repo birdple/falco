@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 // fakeJayClient implements jayClientIface for testing.
 type fakeJayClient struct {
 	putFn    func(ctx context.Context, bucket, key string, data io.Reader, size int64, opts *jayclient.PutOptions) (*jayclient.PutResult, error)
+	rangeFn  func(context.Context, string, string, int64, int64) (*jayclient.GetResult, error)
 	getFn    func(ctx context.Context, bucket, key string) (*jayclient.GetResult, error)
 	headFn   func(ctx context.Context, bucket, key string) (*jayclient.ObjectInfo, error)
 	delFn    func(ctx context.Context, bucket, key string) error
@@ -37,6 +39,12 @@ func (f *fakeJayClient) GetObject(ctx context.Context, bucket, key string) (*jay
 		return nil, errors.New("fakeJayClient: unexpected GetObject call")
 	}
 	return f.getFn(ctx, bucket, key)
+}
+func (f *fakeJayClient) GetObjectRange(ctx context.Context, bucket, key string, offset, length int64) (*jayclient.GetResult, error) {
+	if f.rangeFn == nil {
+		return nil, errors.New("fakeJayClient: unexpected GetObjectRange call")
+	}
+	return f.rangeFn(ctx, bucket, key, offset, length)
 }
 func (f *fakeJayClient) HeadObject(ctx context.Context, bucket, key string) (*jayclient.ObjectInfo, error) {
 	if f.headFn == nil {
@@ -507,5 +515,98 @@ func TestJayStorage_MapToMeta_PrefixedWinsOverLegacy(t *testing.T) {
 	got := mapToMeta(both, 10, "e")
 	if got.ID != "new-id" || got.OwnerID != "new-owner" {
 		t.Fatalf("expected x-amz-meta- to take precedence over legacy key, got %+v", got)
+	}
+}
+
+func TestJayStorage_RangeAndMetadata(t *testing.T) {
+	info := jayclient.ObjectInfo{Size: 10, ChecksumSHA256: "sha", LastModified: "2026-01-02T03:04:05Z", ContentType: "image/png"}
+	fc := &fakeJayClient{
+		rangeFn: func(_ context.Context, bucket, key string, offset, length int64) (*jayclient.GetResult, error) {
+			if bucket != "b" || key != "k" || offset != 2 || length != 3 {
+				t.Fatal("wrong range request")
+			}
+			return &jayclient.GetResult{ObjectInfo: info, ContentLength: 3, Body: io.NopCloser(bytes.NewBufferString("234"))}, nil
+		},
+		headFn: func(context.Context, string, string) (*jayclient.ObjectInfo, error) { return &info, nil },
+		getFn: func(context.Context, string, string) (*jayclient.GetResult, error) {
+			return &jayclient.GetResult{ObjectInfo: info, Body: io.NopCloser(bytes.NewBufferString("0123456789"))}, nil
+		},
+	}
+	js := newJayStorageWithClient(fc, "b")
+	r, meta, err := js.RetrieveRange(t.Context(), "k", 2, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil || string(b) != "234" {
+		t.Fatalf("range: %q %v", b, err)
+	}
+	if meta.Size != 10 || meta.ChecksumSHA256 != "sha" || meta.CreatedAt.IsZero() {
+		t.Fatalf("metadata: %+v", meta)
+	}
+	head, err := js.Stat(t.Context(), "k")
+	if err != nil || *head != *meta {
+		t.Fatalf("head: %+v %v", head, err)
+	}
+	full, got, err := js.Retrieve(t.Context(), "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+	if *got != *meta {
+		t.Fatalf("get: %+v", got)
+	}
+	encoded, err := json.Marshal(meta)
+	if err != nil || bytes.Contains(encoded, []byte("sha")) {
+		t.Fatalf("json: %s %v", encoded, err)
+	}
+}
+
+func TestJayStorage_AvailabilityErrors(t *testing.T) {
+	for _, code := range []string{"ServerBusy", "RateLimitExceeded", "NoSuchBucket", "ObjectUnavailable"} {
+		t.Run(code, func(t *testing.T) {
+			original := &jayclient.Error{Code: code}
+			fc := &fakeJayClient{headFn: func(context.Context, string, string) (*jayclient.ObjectInfo, error) { return nil, original }}
+			js := newJayStorageWithClient(fc, "b")
+			_, err := js.Stat(t.Context(), "k")
+			if errors.Is(err, ErrRateLimited) != (code == "RateLimitExceeded") {
+				t.Fatalf("wrong rate-limit classification: %v", err)
+			}
+			if !errors.Is(err, ErrStorageUnavailable) || !errors.Is(err, original) || errors.Is(err, ErrImageNotFound) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestJayStorage_ServerBusySentinel(t *testing.T) {
+	err := jayError(jayclient.ErrServerBusy)
+	if !errors.Is(err, ErrStorageUnavailable) || !errors.Is(err, jayclient.ErrServerBusy) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestJayStorage_StatsWithoutAdminAddress(t *testing.T) {
+	stats, err := newJayStorageWithClient(&fakeJayClient{}, "b").GetStats(t.Context())
+	if stats != nil || !errors.Is(err, ErrUnsupportedOperation) {
+		t.Fatalf("stats: %+v %v", stats, err)
+	}
+}
+
+func TestJayListChecksFinalPage(t *testing.T) {
+	calls := 0
+	entries := make([]jayclient.ListEntry, DefaultListPageSize)
+	fc := &fakeJayClient{listFn: func(context.Context, string, *jayclient.ListOptions) (*jayclient.ListResult, error) {
+		calls++
+		n := len(entries)
+		if calls == 1 {
+			n--
+		}
+		return &jayclient.ListResult{Objects: entries[:n], IsTruncated: calls <= MaxFullListingObjects/DefaultListPageSize, NextStartAfter: fmt.Sprint(calls)}, nil
+	}}
+	got, err := newJayStorageWithClient(fc, "bk").List(t.Context(), "")
+	if got != nil || !errors.Is(err, ErrListingTooLarge) {
+		t.Fatalf("list returned %d items, %v", len(got), err)
 	}
 }

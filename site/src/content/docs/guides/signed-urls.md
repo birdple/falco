@@ -31,8 +31,8 @@ and `HMAC_SIGNATURE_SIZE` must be `0` (the full 32 bytes) or between 16 and 32.
 Anything else stops the boot instead of turning every delivery into a `403`.
 
 :::caution[`HMAC_REQUIRE_EXPIRY` has no default on purpose]
-It is read directly from the environment, and if it is missing or unparseable
-delivery answers **500**, not "false". The silent fallback would be accepting
+It is read directly from the environment. When signing is required, startup fails
+if it is missing or unparseable. The silent fallback would be accepting
 signed URLs that never expire — a leaked URL that works forever. Set it
 explicitly, in every environment.
 :::
@@ -59,8 +59,8 @@ the query re-encoded in sorted order. (Order does not matter to the verifier,
 which sorts too — but a URL without the signed `exp` does not verify.)
 
 `expires_in` (seconds from now) and `expires_at` (Unix seconds) are mutually
-exclusive. Give neither and the URL carries no expiry at all — which delivery
-accepts only when `HMAC_REQUIRE_EXPIRY=false`. An expiry more than **366 days**
+exclusive. When `HMAC_REQUIRE_EXPIRY=true`, `/sign` rejects a request that omits
+both. With the policy off, a URL can be signed without an expiry. An expiry more than **366 days**
 away is refused with `400 INVALID_EXPIRY`: one centuries out is no expiry at
 all, and would make `HMAC_REQUIRE_EXPIRY=true` meaningless.
 
@@ -104,3 +104,6 @@ does not match, or the `exp` has passed. The comparison is constant-time.
 The signature covers the whole query string, so a client cannot change `w=400`
 to `w=4000` on a URL you signed. It also means every distinct transformation
 needs its own signature — which is the intended cost model.
+
+For signed responses, cache freshness is capped at the remaining signature lifetime.
+Configure the CDN to respect the origin cache headers and include the signature and expiry in its cache key. Existing cached responses may retain their previous TTL until purged.

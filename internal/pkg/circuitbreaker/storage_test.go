@@ -326,6 +326,7 @@ func TestIsBackendFailure(t *testing.T) {
 	assert.False(t, IsBackendFailure(fmt.Errorf("jay: %w", storage.ErrListingTooLarge)))
 	assert.True(t, IsBackendFailure(errors.New("connection refused")))
 	assert.True(t, IsBackendFailure(storage.ErrStorageUnavailable))
+	assert.False(t, IsBackendFailure(errors.Join(storage.ErrStorageUnavailable, storage.ErrRateLimited)))
 	// Cancellation is whoever asked giving up, never the backend.
 	assert.False(t, IsBackendFailure(context.Canceled))
 	assert.False(t, IsBackendFailure(fmt.Errorf("jay client: %w", context.Canceled)))
@@ -435,4 +436,28 @@ func TestShutdownIsForwardedToTheWrappedBackend(t *testing.T) {
 	plain := NewStorageBackend(new(mockBackend), DefaultSettings("plain"))
 	assert.NoError(t, plain.Drain(context.Background()))
 	assert.NoError(t, plain.Close(context.Background()))
+}
+
+func TestStatsFailuresDoNotTripDataBreaker(t *testing.T) {
+	mb := new(mockBackend)
+	mb.On("GetStats", mock.Anything).Return((*storage.StorageStats)(nil), errors.New("admin unavailable"))
+	mb.On("Stat", mock.Anything, "k").Return(&storage.ImageMetadata{ID: "k"}, nil)
+	cb := NewStorageBackend(mb, DefaultSettings("stats-isolation"))
+	for range 10 {
+		_, err := cb.GetStats(context.Background())
+		assert.Error(t, err)
+	}
+	assert.False(t, cb.IsOpen())
+	meta, err := cb.Stat(context.Background(), "k")
+	assert.NoError(t, err)
+	assert.Equal(t, "k", meta.ID)
+}
+
+func TestRangeUnsupportedDoesNotTripBreaker(t *testing.T) {
+	cb := NewStorageBackend(new(mockBackend), DefaultSettings("range"))
+	for range 10 {
+		_, _, err := cb.RetrieveRange(context.Background(), "k", 0, 1)
+		assert.ErrorIs(t, err, storage.ErrUnsupportedOperation)
+	}
+	assert.False(t, cb.IsOpen())
 }

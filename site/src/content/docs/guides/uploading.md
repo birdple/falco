@@ -117,10 +117,12 @@ S3 and R2 included.
 The id and url are what you store; `dimensions` describes the image **after**
 re-encoding, not what you sent.
 
-`MAX_FILE_SIZE_MB` (10 by default) caps the request body. Over it, the upload is
+`MAX_FILE_SIZE_MB` (10 by default) caps the file size. Multipart uploads have an extra 1 MiB for the envelope. Larger files are
 refused with `413 REQUEST_TOO_LARGE` rather than truncated.
 
 ## File passthrough
+
+Use a multipart file or send a raw body with `application/octet-stream` or `application/pdf`. Falco inspects the bytes before choosing how to store them.
 
 Anything that is not an image is stored **byte for byte** — PDFs, archives,
 fonts, videos. Falco is an object store as well as an image service, and

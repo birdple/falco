@@ -62,6 +62,11 @@ func (h *Handler) HandleList(w http.ResponseWriter, r *http.Request) {
 				fmt.Sprintf("More than %d objects under this prefix; page through it with ?limit= and ?cursor=", storage.MaxFullListingObjects))
 			return
 		}
+		if storage.IsUnavailable(err) {
+			fe := retrieveFailure(err)
+			h.sendError(w, fe.status, fe.code, fe.message)
+			return
+		}
 		logger.Error().Err(err).Msg("Failed to list files")
 		h.sendError(w, http.StatusInternalServerError, "LIST_ERROR", "Failed to list files")
 		return
@@ -122,6 +127,11 @@ func (h *Handler) listPage(w http.ResponseWriter, r *http.Request, backend stora
 		MaxKeys:   limit,
 	})
 	if err != nil {
+		if storage.IsUnavailable(err) {
+			fe := retrieveFailure(err)
+			h.sendError(w, fe.status, fe.code, fe.message)
+			return
+		}
 		logger.Error().Err(err).Msg("Failed to list files")
 		h.sendError(w, http.StatusInternalServerError, "LIST_ERROR", "Failed to list files")
 		return

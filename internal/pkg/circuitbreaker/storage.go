@@ -50,8 +50,8 @@ type CircuitBreakerSettings struct {
 // either, so it is decided in the wrapper, which knows whose deadline ran out
 // (see execute).
 func IsBackendFailure(err error) bool {
-	return err != nil && !storage.IsNotFound(err) && !storage.IsListingTooLarge(err) &&
-		!errors.Is(err, context.Canceled)
+	return err != nil && !storage.IsNotFound(err) && !storage.IsListingTooLarge(err) && !errors.Is(err, storage.ErrUnsupportedOperation) &&
+		!errors.Is(err, storage.ErrRateLimited) && !errors.Is(err, context.Canceled)
 }
 
 // abandoned marks an error the caller brought on itself by giving up — its own
@@ -213,6 +213,25 @@ func (s *StorageBackend) Retrieve(ctx context.Context, key string) (io.ReadClose
 	return r.reader, r.metadata, nil
 }
 
+// RetrieveRange forwards the optional range capability through the breaker.
+func (s *StorageBackend) RetrieveRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, *storage.ImageMetadata, error) {
+	reader, ok := s.backend.(storage.RangeReader)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %T cannot read ranges", storage.ErrUnsupportedOperation, s.backend)
+	}
+	result, err := s.execute(ctx, func() (*retrieveResult, error) {
+		r, m, e := reader.RetrieveRange(ctx, key, offset, length)
+		if e != nil {
+			return nil, e
+		}
+		return &retrieveResult{reader: r, metadata: m}, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return result.reader, result.metadata, nil
+}
+
 type retrieveResult struct {
 	reader   io.ReadCloser
 	metadata *storage.ImageMetadata
@@ -233,9 +252,9 @@ func (s *StorageBackend) Health(ctx context.Context) error {
 	return s.executeVoid(ctx, func() error { return s.backend.Health(ctx) })
 }
 
-// GetStats returns storage statistics with circuit breaker protection
+// GetStats uses a separate backend path and does not affect the data-plane breaker.
 func (s *StorageBackend) GetStats(ctx context.Context) (*storage.StorageStats, error) {
-	return s.execute(ctx, func() (*storage.StorageStats, error) { return s.backend.GetStats(ctx) })
+	return s.backend.GetStats(ctx)
 }
 
 // List lists objects with circuit breaker protection
@@ -326,6 +345,7 @@ func (s *StorageBackend) Close(ctx context.Context) error {
 // like it lacks it, since the registry hands out this wrapper and not the
 // backend itself.
 var (
+	_ storage.RangeReader = (*StorageBackend)(nil)
 	_ storage.PagedLister = (*StorageBackend)(nil)
 	_ storage.Closer      = (*StorageBackend)(nil)
 	_ storage.Drainer     = (*StorageBackend)(nil)

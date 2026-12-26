@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/birdple/falco/internal/api/utils"
+	"github.com/birdple/falco/internal/pkg/hashutil"
 	"github.com/birdple/falco/internal/pkg/logger"
 	"github.com/birdple/falco/internal/pkg/metrics"
 	"github.com/birdple/falco/internal/processor"
@@ -92,129 +92,95 @@ func (h *Handler) HandleDelivery(w http.ResponseWriter, r *http.Request) {
 		metrics:        metrics.Default(),
 	}
 
-	// A transformation is CPU worth sharing, so it goes through the cache and
-	// the singleflight. Everything else — the original as stored, or the
-	// original in another encoding — starts by streaming from storage.
-	if wantsTransformation(params) {
-		h.deliverProcessed(w, r, req)
-		return
-	}
-	h.deliverRaw(w, r, req)
-}
-
-// deliveryRequest bundles what both delivery paths need, so neither ends up
-// with a nine-parameter signature.
-type deliveryRequest struct {
-	storageBackend storage.StorageBackend
-	// namespace is the backend the request resolved to; with storageKey it
-	// names the original for every cache and singleflight key.
-	namespace  string
-	storageKey string
-	imageID    string
-	params     *processor.ProcessingParams
-	metrics    *metrics.Metrics
-}
-
-// deliverProcessed serves a request that transforms the image.
-//
-// The cache is consulted first, before any storage round-trip. On a miss, the
-// retrieve-and-process work is deduplicated with singleflight so that N
-// concurrent requests for the same resize pay for one Jay fetch, one decode and
-// one encode between them, instead of N of each.
-//
-// The result is buffered rather than streamed precisely because it is shared:
-// siblings waiting on the same key all get the same bytes.
-func (h *Handler) deliverProcessed(w http.ResponseWriter, r *http.Request, req deliveryRequest) {
-	imageID, params := req.imageID, req.params
-
-	// Resolve the output format now so the cache key is deterministic.
-	params.Format = h.resolveOutputFormat(params.Format)
-
-	cacheKey := h.imageProcessor.GenerateCacheKey(cacheObjectKey(req.namespace, req.storageKey), params)
-	if cachedData, found := h.imageProcessor.GetFromCache(cacheKey); found {
-		h.serveImage(w, r, bytes.NewReader(cachedData), h.buildCachedMetadata(imageID, params, len(cachedData)))
-		return
-	}
-
-	// DoChan rather than Do: the shared work runs on its own context, but a
-	// caller that hangs up stops waiting for it instead of holding a
-	// goroutine (and a connection slot) until the slowest sibling finishes.
-	ch := h.sf.DoChan(cacheKey, func() (any, error) {
-		return h.fetchAndProcess(req, cacheKey)
-	})
-	var res singleflight.Result
-	select {
-	case res = <-ch:
-	case <-r.Context().Done():
-		return
-	}
-
-	if res.Err != nil {
-		if fe, ok := errors.AsType[*fetchError](res.Err); ok {
-			h.sendError(w, fe.status, fe.code, fe.message)
-		} else {
-			logger.Error().Err(res.Err).Msg("Unexpected delivery singleflight error")
-			h.sendError(w, http.StatusInternalServerError, "RETRIEVAL_ERROR", "Failed to deliver image")
-		}
-		return
-	}
-	result := res.Val.(*deliveryResult)
-	// The result is shared with every request that collapsed onto this key,
-	// but the caching directives are not part of the key: each caller gets its
-	// own maxage/smaxage rather than the leader's.
-	meta := *result.meta
-	meta.MaxAge, meta.SMaxAge = params.MaxAge, params.SMaxAge
-	h.serveImage(w, r, bytes.NewReader(result.data), &meta)
-}
-
-// deliverRaw serves the stored object without transforming it: as stored, or
-// re-encoded when the request names another format (?f= or a path extension
-// such as /images/abc.webp).
-//
-// The common case — the stored format already matches — streams straight
-// through: no deduplication, no buffering, memory flat however large the file.
-// A format conversion is CPU work, so it is answered from cache when it can be
-// (the key is computable from the query alone) and cached when it is not.
-func (h *Handler) deliverRaw(w http.ResponseWriter, r *http.Request, req deliveryRequest) {
-	ctx := r.Context()
-	params, m := req.params, req.metrics
-	object := cacheObjectKey(req.namespace, req.storageKey)
-
-	if params.Format != "" {
-		if cachedData, found := h.imageProcessor.GetFromCache(h.imageProcessor.GenerateCacheKey(object, params)); found {
-			h.serveImage(w, r, bytes.NewReader(cachedData), h.buildCachedMetadata(req.imageID, params, len(cachedData)))
+	// Resolve again once if a write raced the metadata and body reads.
+	for attempt := 0; attempt < 2; attempt++ {
+		fe := h.deliverVersion(w, r, req)
+		if fe == nil || r.Context().Err() != nil {
 			return
 		}
-	}
-
-	reader, metadata, fe := h.retrieveOriginal(ctx, req)
-	if fe != nil {
+		if fe == versionChanged && attempt == 0 {
+			continue
+		}
 		h.sendError(w, fe.status, fe.code, fe.message)
 		return
 	}
-	defer func() { _ = reader.Close() }()
+}
 
-	if !utils.IsImageContentType(metadata.ContentType) || !needsReencode(params, metadata) {
-		h.serveImage(w, r, reader, withRequestedTTL(metadata, params))
-		return
+type deliveryRequest struct {
+	storageBackend                 storage.StorageBackend
+	namespace, storageKey, imageID string
+	params                         *processor.ProcessingParams
+	metrics                        *metrics.Metrics
+	original                       *storage.ImageMetadata
+	overlayVersion                 string
+}
+
+var versionChanged = &fetchError{http.StatusServiceUnavailable, "OBJECT_CHANGED", "The object changed while being read, retry later"}
+
+func (h *Handler) deliverVersion(w http.ResponseWriter, r *http.Request, req deliveryRequest) *fetchError {
+	ctx := r.Context()
+	meta, err := req.storageBackend.Stat(ctx, req.storageKey)
+	if ctx.Err() != nil {
+		return nil
 	}
-
-	params.Format = h.resolveOutputFormat(params.Format)
-	cacheKey := h.imageProcessor.GenerateCacheKey(object, params)
-
-	// Duration (semaphore_wait + transform) is recorded by Process(); only the
-	// pass/fail counter, which needs the format labels, stays here.
-	processedImage, err := h.imageProcessor.Process(ctx, reader, params, cacheKey)
 	if err != nil {
-		m.ImageProcessingTotal.WithLabelValues(metadata.Format, params.Format, "error").Inc()
-		fe := processFailure(err)
-		h.sendError(w, fe.status, fe.code, fe.message)
-		return
+		return retrieveFailure(err)
 	}
-	m.ImageProcessingTotal.WithLabelValues(metadata.Format, params.Format, "success").Inc()
-	defer func() { _ = processedImage.Data.Close() }()
+	if meta == nil {
+		return retrieveFailure(storage.ErrStorageUnavailable)
+	}
+	req.original = meta
+	if !utils.IsImageContentType(meta.ContentType) || (!wantsTransformation(req.params) && !needsReencode(req.params, meta)) {
+		return h.deliverRaw(w, r, req)
+	}
+	if meta.Size > h.maxSourceBytes() {
+		return sourceTooLarge()
+	}
+	params := *req.params
+	params.Format = h.resolveOutputFormat(params.Format)
+	req.params = &params
+	version, fe := h.watermarkVersion(ctx, req)
+	if fe != nil {
+		return fe
+	}
+	req.overlayVersion = version
+	source := representationTag(meta)
+	key := ""
+	// Without a trustworthy identity (e.g. legacy filesystem sidecars), never
+	// share a mutable name between requests or reuse an unverifiable render.
+	if source != "" && (params.WatermarkSource == "" || version != "") {
+		recipe := h.imageProcessor.GenerateCacheKey(cacheObjectKey(req.namespace, req.storageKey), &params)
+		key = recipe + ":" + hashutil.GenerateSHA256([]byte(strings.Join([]string{source, meta.ContentType, meta.Format, version}, "\x00")))
+		if data, ok := h.imageProcessor.GetFromCache(key); ok {
+			h.serveBytes(w, r, data, h.buildCachedMetadata(req.imageID, &params, len(data)))
+			return nil
+		}
+	}
+	work := func(workCtx context.Context) (any, error) { return h.fetchAndProcess(workCtx, req, key) }
+	var value any
+	if key == "" {
+		value, err = work(ctx)
+	} else {
+		value, err = h.sf.Do(ctx, key, work)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if fe, ok := errors.AsType[*fetchError](err); ok {
+			return fe
+		}
+		return retrieveFailure(err)
+	}
+	result := value.(*deliveryResult)
+	out := *result.meta
+	out.MaxAge, out.SMaxAge = params.MaxAge, params.SMaxAge
+	h.serveBytes(w, r, result.data, &out)
+	return nil
+}
 
-	h.serveImage(w, r, processedImage.Data, h.buildProcessedMetadata(req.imageID, processedImage, params))
+func sourceTooLarge() *fetchError {
+	return &fetchError{http.StatusUnprocessableEntity, "SOURCE_TOO_LARGE", "Stored source exceeds the processing limit"}
 }
 
 // withRequestedTTL lets ?maxage= / ?smaxage= override the stored TTLs on the
@@ -264,6 +230,8 @@ func (h *Handler) retrieveOriginal(ctx context.Context, req deliveryRequest) (io
 // a 500.
 func retrieveFailure(err error) *fetchError {
 	switch {
+	case errors.Is(err, context.Canceled):
+		return &fetchError{http.StatusRequestTimeout, "CANCELED", "Request canceled"}
 	case storage.IsNotFound(err):
 		return &fetchError{http.StatusNotFound, "IMAGE_NOT_FOUND", "Image not found"}
 	case storage.IsUnavailable(err):
@@ -756,13 +724,7 @@ const fallbackFormat = "webp"
 // wantsTransformation reports whether the request asks for anything that
 // changes the pixels.
 //
-// It is decidable from the query string alone, before any storage I/O — which
-// is the whole point: it is what lets the cache-first path compute a cache key
-// and answer without ever talking to storage.
-//
-// Format is deliberately NOT part of this: asking for the same image in another
-// encoding needs processing but is not a transformation of the image itself,
-// and the two are handled by different branches below.
+// Format-only conversion is decided separately from the stored format.
 func wantsTransformation(p *processor.ProcessingParams) bool {
 	return p.Width != 0 || p.Height != 0 || p.Quality != 0 ||
 		p.CropW != 0 || p.CropH != 0 ||
@@ -789,9 +751,7 @@ func (h *Handler) resolveOutputFormat(requested string) string {
 // shape that serveImage expects, carrying over the caching directives that came
 // from the query string.
 //
-// ID and CreatedAt are the same ones buildCachedMetadata uses, so the ETag and
-// Last-Modified of a fresh render match those of the cache hit that follows it;
-// otherwise no conditional request could ever match across the two.
+// The epoch suppresses Last-Modified. The output digest supplies the ETag.
 func (h *Handler) buildProcessedMetadata(imageID string, processed *processor.ProcessedImage, params *processor.ProcessingParams) *storage.ImageMetadata {
 	meta := &storage.ImageMetadata{
 		ID:           imageID,
@@ -813,10 +773,7 @@ func (h *Handler) buildProcessedMetadata(imageID string, processed *processor.Pr
 
 // buildCachedMetadata describes a byte slice served straight from the LRU cache.
 //
-// CreatedAt is a fixed epoch on purpose: the content is addressed by id, so any
-// real timestamp here would be arbitrary — and an arbitrary one would make the
-// ETag and Last-Modified differ between a cache hit and a cache miss for the
-// exact same bytes.
+// As on a miss, there is no reliable wall-clock modification time.
 func (h *Handler) buildCachedMetadata(imageID string, params *processor.ProcessingParams, size int) *storage.ImageMetadata {
 	return &storage.ImageMetadata{
 		ID:          imageID,
@@ -829,74 +786,81 @@ func (h *Handler) buildCachedMetadata(imageID string, params *processor.Processi
 	}
 }
 
-// fetchAndProcess retrieves the original and transforms it. It is the body
-// shared by every request that collapsed onto the same singleflight key.
-//
-// Its contexts are built on context.Background() rather than the request's, and
-// that is deliberate: this work is shared, so one client hanging up must not
-// cancel it for the siblings still waiting on the result.
-func (h *Handler) fetchAndProcess(req deliveryRequest, cacheKey string) (*deliveryResult, error) {
-	imageID, params, m := req.imageID, req.params, req.metrics
-
-	// Re-check: another goroutine may have filled the cache while this
-	// one waited for its turn at the key.
-	if cachedData, found := h.imageProcessor.GetFromCache(cacheKey); found {
-		return &deliveryResult{
-			data: cachedData,
-			meta: h.buildCachedMetadata(imageID, params, len(cachedData)),
-		}, nil
+// Reserve encoded input bytes before opening a stream. Only the flight
+// leader needs a reservation. Close Jay before waiting on the native encoder.
+func (h *Handler) fetchAndProcess(ctx context.Context, req deliveryRequest, key string) (*deliveryResult, error) {
+	params := *req.params
+	if key != "" {
+		if data, ok := h.imageProcessor.GetFromCache(key); ok {
+			return &deliveryResult{data: data, meta: h.buildCachedMetadata(req.imageID, &params, len(data))}, nil
+		}
 	}
-
-	retrieveCtx, retrieveCancel := context.WithTimeout(context.Background(), deliveryRetrieveTimeout)
-	defer retrieveCancel()
-	reader, metadata, fe := h.retrieveOriginal(retrieveCtx, req)
+	limit := req.original.Size
+	if limit <= 0 {
+		limit = h.maxSourceBytes()
+	}
+	budget := limit
+	if params.WatermarkSource != "" {
+		budget += maxWatermarkBytes
+	}
+	release, fe := h.admit(ctx, budget)
 	if fe != nil {
 		return nil, fe
 	}
-	defer func() { _ = reader.Close() }()
-
-	// A non-image cannot be transformed: buffer and serve it as-is. Buffering
-	// (unlike deliverRaw) is required because the result may be shared with
-	// sibling callers waiting on the singleflight.
-	if !utils.IsImageContentType(metadata.ContentType) {
-		data, err := io.ReadAll(reader)
-		if err != nil {
-			logger.Error().Err(err).Msg("Failed to read raw image body")
-			return nil, &fetchError{http.StatusInternalServerError, "RETRIEVAL_ERROR", "Failed to read image"}
-		}
-		return &deliveryResult{data: data, meta: metadata}, nil
-	}
-
-	processCtx, processCancel := context.WithTimeout(context.Background(), deliveryProcessTimeout)
-	defer processCancel()
-
-	// The overlay is loaded here and not at parse time: this is the cache-miss
-	// path, so a request answered from cache never pays for it. A failure is
-	// returned rather than swallowed — an image served without the watermark it
-	// was asked for looks exactly like one that worked. It is resolved before
-	// the original is read into the processor, so a slow overlay fetch does
-	// not hold the storage stream open any longer than needed.
-	if wmErr := h.resolveWatermark(processCtx, req.storageBackend, req.namespace, params); wmErr != nil {
+	defer release()
+	retrieveCtx, cancel := context.WithTimeout(ctx, deliveryRetrieveTimeout)
+	defer cancel()
+	if wmErr := h.resolveWatermark(retrieveCtx, req.storageBackend, req.namespace, &params, req.overlayVersion); wmErr != nil {
 		return nil, wmErr
 	}
-
-	// Duration (semaphore_wait + transform) is recorded by Process(); only the
-	// pass/fail counter, which needs the format labels, stays here.
-	processedImage, err := h.imageProcessor.Process(processCtx, reader, params, cacheKey)
+	reader, meta, fe := h.retrieveOriginal(retrieveCtx, req)
+	if fe != nil {
+		return nil, fe
+	}
+	if !sameRepresentation(req.original, meta) {
+		_ = reader.Close()
+		return nil, versionChanged
+	}
+	var input bytes.Buffer
+	if meta.Size > 0 {
+		input.Grow(int(meta.Size) + bytes.MinRead + 1)
+	}
+	n, err := input.ReadFrom(io.LimitReader(reader, limit+1))
+	closeErr := reader.Close()
+	cancel()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil || closeErr != nil {
+		return nil, retrieveFailure(errors.Join(err, closeErr))
+	}
+	if n > h.maxSourceBytes() {
+		return nil, sourceTooLarge()
+	}
+	if n > limit || (meta.Size > 0 && n != meta.Size) || (meta.ChecksumSHA256 != "" && hashutil.GenerateSHA256(input.Bytes()) != meta.ChecksumSHA256) {
+		return nil, versionChanged
+	}
+	processCtx, stop := context.WithTimeout(ctx, deliveryProcessTimeout)
+	defer stop()
+	processed, err := h.imageProcessor.Process(processCtx, &input, &params, key)
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
-		m.ImageProcessingTotal.WithLabelValues(metadata.Format, params.Format, "error").Inc()
+		req.metrics.ImageProcessingTotal.WithLabelValues(meta.Format, params.Format, "error").Inc()
 		return nil, processFailure(err)
 	}
-	m.ImageProcessingTotal.WithLabelValues(metadata.Format, params.Format, "success").Inc()
-	defer func() { _ = processedImage.Data.Close() }()
-
-	data, err := processedBytes(processedImage)
+	req.metrics.ImageProcessingTotal.WithLabelValues(meta.Format, params.Format, "success").Inc()
+	defer func() { _ = processed.Data.Close() }()
+	data, err := processedBytes(processed)
 	if err != nil {
-		logger.Error().Err(err).Msg("Failed to read processed image")
 		return nil, &fetchError{http.StatusInternalServerError, "PROCESSING_FAILED", "Failed to read processed image"}
 	}
+	return &deliveryResult{data: data, meta: h.buildProcessedMetadata(req.imageID, processed, &params)}, nil
+}
 
-	return &deliveryResult{data: data, meta: h.buildProcessedMetadata(imageID, processedImage, params)}, nil
+func sameRepresentation(a, b *storage.ImageMetadata) bool {
+	return a != nil && b != nil && representationTag(a) == representationTag(b) && a.Size == b.Size && a.ContentType == b.ContentType && a.Format == b.Format
 }
 
 // processedBytes returns the encoded output, reusing the processor's slice
