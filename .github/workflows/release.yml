@@ -22,6 +22,25 @@ jobs:
     name: CI
     uses: ./.github/workflows/ci.yml
 
+  vips-compat:
+    name: libvips compatibility
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        alpine: ['3.24', '3.25']
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Test processing on Alpine
+        env:
+          ALPINE_VERSION: ${{ matrix.alpine }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "golang:1.27.5-alpine${ALPINE_VERSION}" sh -euc '
+            apk add --no-cache gcc g++ musl-dev vips-dev pkgconf
+            pkg-config --modversion vips
+            go test -race ./internal/processor ./internal/api/handlers
+          '
+
   # ---------------------------------------------------------------------------
   # The image goes first and is published only after it has been started. The
   # GitHub release is what announces it, so it is created last: a release whose
@@ -163,6 +182,10 @@ jobs:
           brew install vips
           echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
 
+      - name: Test image processing (macOS)
+        if: matrix.libc == 'native'
+        run: go test -race ./internal/processor ./internal/api/handlers
+
       - name: Build and smoke test (macOS)
         if: matrix.libc == 'native'
         run: scripts/release-binary.sh "${{ steps.vars.outputs.version }}" "${{ steps.vars.outputs.commit }}" dist
@@ -181,7 +204,7 @@ jobs:
   release:
     name: Publish
     runs-on: ubuntu-latest
-    needs: [image, binaries]
+    needs: [image, binaries, vips-compat]
     timeout-minutes: 15
     permissions:
       contents: write

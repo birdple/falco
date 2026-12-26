@@ -52,9 +52,9 @@ For what it deliberately does *not* do — and how it compares to imgproxy — s
 
 ## Requirements
 
-libvips **8.18**, because the bindings (`github.com/cshum/vipsgen/vips`) are
-generated against it. Ubuntu 24.04 ships 8.15 and Debian trixie 8.16; neither
-works. The container image already has the right one.
+Falco uses bindings generated against libvips **8.18**. The release build
+also tests them with **8.19** on macOS. Ubuntu 24.04 ships 8.15 and Debian
+trixie 8.16; neither works. The container image includes libvips.
 
 ```bash
 sudo apt install libvips-dev   # Debian/Ubuntu 26.04+

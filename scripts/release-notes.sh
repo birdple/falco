@@ -40,7 +40,8 @@ docker pull ghcr.io/birdple/falco:${VERSION}
 ## Binaries
 
 falco links **libvips through CGO**, so the binaries are not static: each one
-needs libvips **8.18.x** installed on the system it runs on. Pick by your
+is built and tested against libvips **8.18.x** on Linux and **8.19.x** on
+macOS. Install the corresponding libvips version on the system running it. Pick by your
 distribution's libc, not only by architecture.
 
 | File | For |

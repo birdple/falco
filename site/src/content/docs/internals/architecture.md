@@ -73,8 +73,8 @@ backend failure.
 
 ## libvips, through cgo
 
-The bindings are `github.com/cshum/vipsgen`, generated against libvips 8.18 —
-not govips, which is the other common choice and a different API.
+The bindings are `github.com/cshum/vipsgen`, generated against libvips 8.18.
+The macOS release also tests them against libvips 8.19.
 
 `vips.Startup` is given an explicit configuration rather than `nil`: vipsgen
 reads a nil config as "SIMD off", which makes every encode measurably slower. It

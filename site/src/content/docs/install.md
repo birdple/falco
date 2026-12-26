@@ -30,7 +30,8 @@ for a compose file worth copying.
 ## Prebuilt binaries
 
 Every release attaches five archives. They are **not static**: each one needs
-libvips 8.18 present on the host, and the two Linux builds are not
+libvips installed on the host. Linux releases are built against 8.18 and
+macOS releases against 8.19. The two Linux builds are not
 interchangeable — one links against glibc's libvips and the other against musl's.
 
 | Archive | For |
@@ -62,11 +63,11 @@ published — a cgo binary that compiles is not yet a cgo binary that links at
 runtime, so the release does not take that on faith. Checksums are in
 `checksums.txt` on the release page.
 
-:::caution[Why the libvips version is exact]
+:::caution[libvips version]
 Falco uses `github.com/cshum/vipsgen/vips`, whose bindings are generated against
-libvips **8.18**. An older libvips does not merely warn — the package does not
-compile, and a binary built against one ABI will not load another. Ubuntu 24.04
-ships 8.15 and Debian trixie 8.16; neither works.
+libvips **8.18**. Falco tests the bindings against **8.19** on macOS as well.
+Older versions do not compile. Install the same libvips series used to build
+the binary. Ubuntu 24.04 ships 8.15 and Debian trixie 8.16; neither works.
 :::
 
 ## From source

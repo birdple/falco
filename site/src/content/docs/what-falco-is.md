@@ -51,5 +51,5 @@ set the browser and CDN TTLs per request.
 - **Not a database.** Falco keeps no state of its own beyond an in-memory cache.
   Everything durable lives in the storage backend.
 - **Not static.** libvips is a C library linked with cgo, so the binary is not a
-  static one: the host needs libvips 8.18 installed. The container image already
-  has it.
+  static one: the host needs libvips. Linux releases use 8.18 and macOS
+  releases use 8.19. The container image already includes the library.
