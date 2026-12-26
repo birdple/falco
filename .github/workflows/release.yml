@@ -155,7 +155,10 @@ jobs:
             runner: ubuntu-24.04-arm
             libc: musl
           - name: darwin/arm64
-            runner: macos-latest
+            # macos-latest is macOS 26, whose arm64 pool is smaller; GitHub
+            # cancels jobs it cannot place in about 15 minutes. macOS 15
+            # still serves the larger arm64 pool.
+            runner: macos-15
             libc: native
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

@@ -1,0 +1,41 @@
+name: Release retry
+
+# GitHub cancels a hosted job that no machine picks up in about 15 minutes
+# ("The job was not acquired by Runner of type hosted even after multiple
+# attempts"). Since November 2026 the macOS arm64 pool is the one that runs
+# short, and a release cancelled that way has published nothing. Retry the
+# failed jobs: scripts/retry-unacquired.sh decides, because only jobs that
+# never got a runner may be retried — a real failure has to stay red.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions: {}
+
+# One retry decision at a time per release run.
+concurrency:
+  group: release-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+# Third-party actions are pinned by commit SHA (the tag is in the comment).
+jobs:
+  retry:
+    name: Retry unacquired jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event.workflow_run.conclusion == 'failure'
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Retry failed jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: scripts/retry-unacquired.sh "$RUN_ID" "$ATTEMPT"
